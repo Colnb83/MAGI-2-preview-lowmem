@@ -3501,3 +3501,13 @@ def binary_search_expert_id(
         lo = tl.where(below, mid, lo)
         hi = tl.where(below, hi, mid - 1)
     return lo
+
+
+# -----------------------------------------------------------------------------
+# Per-step profiler (MAGI2_PROFILE=1). No-op, and not even imported, when unset.
+# -----------------------------------------------------------------------------
+
+if env_is_true("MAGI2_PROFILE"):
+    from inference.utils import profiler as _magi2_profiler
+
+    _magi2_profiler.install_preview_hooks(globals())
