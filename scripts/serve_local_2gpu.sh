@@ -10,7 +10,7 @@
 # cancelled at its next denoising step first).
 # Service knobs (env): MAGI2_SERVE_PORT (host port, default 8189), MAGI2_SERVE_NAME
 # (container name, default magi2-svc-serve), MAGI2_SERVE_STOP_TIMEOUT (seconds
-# allowed for a clean stop, default 60), MAGI2_SERVE_KEEP (finished jobs kept,
+# allowed for a clean stop before the container is signalled, default 60), MAGI2_SERVE_KEEP (finished jobs kept,
 # default 20), MAGI2_SERVE_DESYNC_GRACE_S (default 120), MAGI2_SERVE_QUANT (label
 # reported by /health; default fp8 when MAGI2_MOE_FP8=1, else bf16).
 # Job files (mp4, raw frames) live in $MAGI2_CACHE_HOST/serve while the service runs.
@@ -26,11 +26,19 @@ NAME="${MAGI2_SERVE_NAME:-magi2-svc-serve}"
 PORT="${MAGI2_SERVE_PORT:-8189}"
 STOP_TIMEOUT="${MAGI2_SERVE_STOP_TIMEOUT:-60}"
 
+# Ask the service to stop by itself (stop file: every rank exits 0, so torchrun
+# exits 0 too); only if that does not work in time, signal the container.
+request_stop() {
+  docker exec "$NAME" touch /tmp/magi2_serve/stop >/dev/null 2>&1 || true
+  timeout "$STOP_TIMEOUT" docker wait "$NAME" >/dev/null 2>&1 \
+    || docker stop -t 10 "$NAME" >/dev/null 2>&1 || true
+}
+
 RESOLUTION=540p
 ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --stop) exec docker stop -t "$STOP_TIMEOUT" "$NAME" ;;
+    --stop) request_stop; exit 0 ;;
     --resolution) RESOLUTION="$2"; shift 2 ;;
     *) ARGS+=("$1"); shift ;;
   esac
@@ -87,7 +95,7 @@ stop_service() {
   [[ "$STOPPING" == 1 ]] && return
   STOPPING=1
   echo "[serve_local_2gpu] stopping $NAME (up to ${STOP_TIMEOUT}s)" >&2
-  docker stop -t "$STOP_TIMEOUT" "$NAME" >/dev/null 2>&1 || true
+  request_stop
 }
 trap stop_service INT TERM
 
