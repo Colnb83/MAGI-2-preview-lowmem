@@ -52,7 +52,7 @@ def _use_fa2_attention() -> bool:
     if forced in ("fa2", "fa3"):
         return forced == "fa2"
     return flash_attn_3_cuda is None or torch.cuda.get_device_capability()[0] != 9
-from magi_compiler import magi_compile, magi_register_custom_op
+from inference.utils.magi_compat import magi_compile, magi_register_custom_op
 from inference.flash_mh_moe import (
     compute_topk_probs_and_indices as _mh_moe_compute_topk,
     flash_mh_moe_fwd as _mh_moe_fwd,
