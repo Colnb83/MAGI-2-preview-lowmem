@@ -20,3 +20,32 @@ Conventions:
 | 2026-11-25 | none (a57d152), no-weights smoke | `SKIP_LOAD_MODEL=1 MAGI2_FAKE_TEXT_ENCODER=1`, 2 steps | n/a (2 steps) | 6 min 11 s | 82.9 / 85.9 | n/a | not kept (noise) | Exit 0; 896x512, 12.5 fps, 10 s, with audio track. First step 166 s (cold compile cache). |
 | 2026-11-25 | none (a57d152), no-weights smoke | same, 5 steps | 12.2 to 12.5 (steps 2 to 5) | 5 min 30 s | 83.3 / 85.7 | n/a | not kept (noise) | Synthetic weights; step times are not comparable with real weights for the MoE path. |
 | 2026-11-26 | **baseline**, none (a57d152) | defaults, 100 steps (`OMP_NUM_THREADS=16`) | **12.58** (mean 12.50, min 11.99, max 13.10) | **24 min 58 s** | **83.3 / 86.4** | n/a | `baseline_100.mp4` | Denoise 21 min 59 s; step 1 81.5 s (warm compile cache). Weight streaming 60.5 s, text encode 40.3 s (CPU), decode 48.6 s. torch peak reserved 82.0 GB (rank 0). Audio mean -43.4 dB, max -22.0 dB (not silent). Step time drifted upward during the run: median 12.10 s over steps 3 to 40, 12.46 s over 41 to 60, 12.8 s over 61 to 100; cause not established. A 1.5 TB file deletion on the same NVMe ran during step 63, after the drift had started. |
+| 2026-11-26 | per-step profiler (branch `perf/profile`, d9c7a79), real weights | `MAGI2_PROFILE=1`, 5 steps | 13.15 (steps 3 to 5: 12.98 to 13.24) | 4 min 37 s | 83.3 / 86.5 | n/a | `profile_real_5step.mp4` (5 steps, not a quality clip) | Breakdown below. torch peak reserved 81.99 GB (rank 0), 81.31 GB (rank 1). 13.15 s is 0.57 s above the baseline median; the baseline's own first 40 steps ran at 12.10 s, so profiling overhead on real weights is at most about 1 s per step and is not separated from run-to-run drift. |
+
+## Per-step breakdown, real weights (task 2)
+
+540p, seed 42, `prompts/fox_structured.json`, 5 steps, `MAGI2_PROFILE=1`, rank 0, median of
+steps 3 to 5, measured step wall time 13.152 s. Rows are exclusive (nested regions are
+subtracted). "Everything else" is zero by construction because the sampler wrappers cover
+the whole loop body; the unattributed compute is the "compiled TransformerBlock" row.
+
+| Category | Calls per step | ms | ms per call | % of step |
+|---|---|---|---|---|
+| Attention kernel (FA2) | 40 | 4742 | 118.6 | 36.1 |
+| Ulysses all-to-all, q/k/v before attention | 40 | 1394 | 34.9 | 10.6 |
+| Ulysses all-to-all, output after attention | 40 | 836 | 20.9 | 6.4 |
+| `ep_dispatch` (all-to-all) | 36 | 397 | 11.0 | 3.0 |
+| `ep_undispatch` (all-to-all) | 36 | 709 | 19.7 | 5.4 |
+| Routing: `_route` (logits + top-k) | 36 | 325 | 9.0 | 2.5 |
+| Routing: global sort | 36 | 41 | 1.1 | 0.3 |
+| FP8 to bf16 conversion (`_expert_weight`) | 108 | 720 | 6.7 | 5.5 |
+| MoE Triton kernel | 36 | 1772 | 49.2 | 13.5 |
+| Compiled `TransformerBlock`, outside the custom ops | 1 | 1971 | | 15.0 |
+| Custom-op glue, adapters, scheduler dispatch, sampler | | 211 | | 1.6 |
+| Everything else | | 0.1 | | 0.0 |
+| **Sum of rows** | | **13118** | | **99.7** |
+
+Grouped: attention 36.1%; cross-GPU all-to-all 25.4% (Ulysses 17.0%, expert dispatch 8.4%);
+MoE kernel plus FP8 conversion 19.0%; compiled block 15.0%; routing 2.8%.
+The collective rows include time rank 0 spends waiting for rank 1 to reach the same
+collective (`MAGI2_PROFILE_SKEW=1` separates the two; not run on real weights).
