@@ -15,6 +15,7 @@
 """Checkpoint loading for MAGI-2 models."""
 
 import gc
+import os
 
 import torch
 
@@ -38,7 +39,12 @@ def load_magi2_model(config: Magi2Config) -> torch.nn.Module:
 
     # MAGI2_MOE_FP8 implies building on the GPU and streaming weights in, since
     # each rank's bf16 host copy would not fit in system RAM.
-    build_on_gpu = env_is_true("MAGI2_MOE_FP8") or env_is_true("MAGI2_LOAD_TO_GPU")
+    # MAGI2_MOE_QUANT=nvfp4 quantizes on the GPU while streaming, same constraint.
+    build_on_gpu = (
+        env_is_true("MAGI2_MOE_FP8")
+        or env_is_true("MAGI2_LOAD_TO_GPU")
+        or (os.environ.get("MAGI2_MOE_QUANT") or "").strip().lower() == "nvfp4"
+    )
     if build_on_gpu:
         with torch.device(f"cuda:{torch.cuda.current_device()}"):
             model = Transformer(arch, ep_size=config.engine_config.ep_size)

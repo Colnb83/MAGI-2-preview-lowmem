@@ -58,6 +58,11 @@ from inference.flash_mh_moe import (
     flash_mh_moe_fwd as _mh_moe_fwd,
     flash_mh_moe_global_sort as _mh_moe_global_sort,
 )
+from inference.flash_mh_moe.nvfp4 import (
+    nvfp4_dequant_experts,
+    nvfp4_quantize_experts,
+    pack_device_layout as nvfp4_pack_device_layout,
+)
 from torch.library import triton_op, wrap_triton
 
 from inference.common.magi2_config import ModelConfig, MoEConfig
@@ -2614,8 +2619,43 @@ class CoreMultiHeadMoE(nn.Module):
         # float8_e4m3fn with a per-(expert, output-channel) fp32 scale and are
         # dequantized one layer at a time right before the MoE kernel. Halves
         # the dominant expert footprint (~217GB bf16 across all layers).
-        self.fp8_experts = env_is_true("MAGI2_MOE_FP8")
+        # MAGI2_MOE_QUANT=nvfp4 takes precedence: experts live as NVFP4 (4-bit
+        # E2M1 codes, one E4M3 scale per 16 weights along the input dim, one
+        # fp32 scale per expert; 4.5 bits/weight) in the transposed "device"
+        # layout of inference/flash_mh_moe/nvfp4.py and are dequantized to
+        # bf16 one layer at a time by a Triton kernel.
+        moe_quant = (os.environ.get("MAGI2_MOE_QUANT") or "").strip().lower()
+        if moe_quant not in ("", "nvfp4"):
+            raise ValueError(f"MAGI2_MOE_QUANT must be unset or 'nvfp4', got {moe_quant!r}")
+        self.nvfp4_experts = moe_quant == "nvfp4"
+        self.fp8_experts = env_is_true("MAGI2_MOE_FP8") and not self.nvfp4_experts
         self.compute_dtype = config.params_dtype
+        if self.nvfp4_experts:
+            if config.params_dtype != torch.bfloat16:
+                raise ValueError("MAGI2_MOE_QUANT=nvfp4 expects bf16 expert compute")
+            for name in ("W_gate", "W_up", "W_down"):
+                bf16 = getattr(self, name)
+                n_exp, d_in, d_out = bf16.shape
+                setattr(
+                    self,
+                    name,
+                    nn.Parameter(
+                        torch.empty(n_exp, d_in, d_out // 2, dtype=torch.uint8),
+                        requires_grad=False,
+                    ),
+                )
+                del bf16
+                # E4M3 codes kept as uint8 so no float cast can touch them
+                self.register_buffer(
+                    f"{name}_bscale",
+                    torch.zeros(n_exp, d_in // 16, d_out, dtype=torch.uint8),
+                    persistent=False,
+                )
+                self.register_buffer(
+                    f"{name}_scale",
+                    torch.zeros(n_exp, dtype=torch.float32),
+                    persistent=False,
+                )
         if self.fp8_experts:
             for name in ("W_gate", "W_up", "W_down"):
                 bf16 = getattr(self, name)
@@ -2691,10 +2731,21 @@ class CoreMultiHeadMoE(nn.Module):
 
     def _expert_weight(self, name: str) -> torch.Tensor:
         weight = getattr(self, name)
+        if self.nvfp4_experts:
+            return nvfp4_dequant_experts(
+                weight, getattr(self, f"{name}_bscale"), getattr(self, f"{name}_scale")
+            )
         if not self.fp8_experts:
             return weight
         scale = getattr(self, f"{name}_scale")
         return (weight.to(torch.float32) * scale).to(self.compute_dtype)
+
+    def _expert_storage_tensors(self) -> list[torch.Tensor]:
+        """Tensors whose GPU storage holds the bulk of the expert weights."""
+        tensors = [getattr(self, name) for name in self._EXPERT_PARAM_NAMES]
+        if self.nvfp4_experts:
+            tensors += [getattr(self, f"{name}_bscale") for name in self._EXPERT_PARAM_NAMES]
+        return tensors
 
     _EXPERT_PARAM_NAMES = ("W_gate", "W_up", "W_down")
 
@@ -2707,17 +2758,21 @@ class CoreMultiHeadMoE(nn.Module):
         ``restore_expert_storage_`` + a reload brings the bytes back.
         """
         freed = 0
-        for name in self._EXPERT_PARAM_NAMES:
-            storage = getattr(self, name).untyped_storage()
+        for tensor in self._expert_storage_tensors():
+            storage = tensor.untyped_storage()
             freed += storage.nbytes()
             storage.resize_(0)
         return freed
 
     @torch.no_grad()
     def restore_expert_storage_(self) -> None:
-        for name in self._EXPERT_PARAM_NAMES:
-            param = getattr(self, name)
+        for param in self._expert_storage_tensors():
             param.untyped_storage().resize_(param.numel() * param.element_size())
+        if self.nvfp4_experts:
+            # Block scales must never hold garbage (0x7F / 0xFF are E4M3 NaN);
+            # the reload overwrites them, the SKIP_LOAD_MODEL path does not.
+            for name in self._EXPERT_PARAM_NAMES:
+                getattr(self, f"{name}_bscale").zero_()
 
     def expert_storage_released(self) -> bool:
         return self.W_gate.untyped_storage().nbytes() == 0
@@ -2730,6 +2785,9 @@ class CoreMultiHeadMoE(nn.Module):
         done per (expert, output-channel), reducing over the input dim (dim 1).
         """
         param = getattr(self, name)
+        if self.nvfp4_experts:
+            self._load_expert_weight_nvfp4_(name, value)
+            return
         if not self.fp8_experts:
             param.copy_(value)
             return
@@ -2738,6 +2796,31 @@ class CoreMultiHeadMoE(nn.Module):
         scale = amax / torch.finfo(torch.float8_e4m3fn).max
         param.copy_((value / scale).to(torch.float8_e4m3fn))
         getattr(self, f"{name}_scale").copy_(scale)
+
+    @torch.no_grad()
+    def _load_expert_weight_nvfp4_(self, name: str, value: torch.Tensor) -> None:
+        """Quantize a bf16/fp32 ``[E, in, out]`` expert tensor to NVFP4 on its
+        device, a chunk of experts at a time (comfy-kitchen's amax rule)."""
+        param = getattr(self, name)
+        bscale = getattr(self, f"{name}_bscale")
+        scale = getattr(self, f"{name}_scale")
+        if value.dtype == torch.uint8 and value.shape == param.shape:
+            # zero placeholder handed out for EP ranks without real heads
+            param.copy_(value)
+            bscale.zero_()
+            scale.zero_()
+            return
+        n_exp, d_in, half_out = param.shape
+        if tuple(value.shape) != (n_exp, d_in, 2 * half_out):
+            raise ValueError(
+                f"{name}: expected [{n_exp}, {d_in}, {2 * half_out}], got {tuple(value.shape)}"
+            )
+        for e0 in range(0, n_exp, 128):
+            codes, bcode, s = nvfp4_quantize_experts(value[e0 : e0 + 128].to(param.device))
+            packed, bcode_t = nvfp4_pack_device_layout(codes, bcode)
+            param[e0 : e0 + 128].copy_(packed)
+            bscale[e0 : e0 + 128].copy_(bcode_t)
+            scale[e0 : e0 + 128].copy_(s)
 
     def _forward_impl(self, x: torch.Tensor) -> torch.Tensor:
         x_heads = x.view(-1, self.num_heads, self.d_head)

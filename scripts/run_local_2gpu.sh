@@ -3,6 +3,7 @@
 # official sandai/magi-2-preview image, with local changes:
 #   - FA2 attention instead of Hopper-only FA3
 #   - FP8 expert weights (MAGI2_MOE_FP8=1), streamed straight to GPU
+#     (MAGI2_MOE_QUANT=nvfp4: NVFP4 expert storage instead, 4.5 bits/weight)
 #   - cp=2 / ep=2 configs under configs/local/
 #   - NCCL_P2P_DISABLE=1: PCIe P2P between the two cards hangs NCCL on this
 #     host (IOMMU active, no iommu=pt); host-memory transport gives ~28 GB/s.
@@ -56,6 +57,7 @@ exec docker run --rm --gpus all --ipc=host --ulimit memlock=-1 --ulimit stack=67
   -w /workspace/magi2 \
   -e HOME=/tmp/home -e MAGI2_CKPT_ROOT=/ckpt -e PYTHONPATH=/workspace/magi2 \
   -e MAGI2_MOE_FP8="${MAGI2_MOE_FP8:-1}" \
+  -e MAGI2_MOE_QUANT="${MAGI2_MOE_QUANT:-}" \
   -e MAGI2_PREVIEW_OFFLOAD_MODE="${MAGI2_PREVIEW_OFFLOAD_MODE:-gpu}" \
   -e MAGI2_TEXT_ENC_OFFLOAD_MODE="${MAGI2_TEXT_ENC_OFFLOAD_MODE:-cpu}" \
   -e MAGI2_REFINER_OFFLOAD_MODE="${MAGI2_REFINER_OFFLOAD_MODE:-roundtrip}" \
