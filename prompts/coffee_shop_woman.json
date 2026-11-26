@@ -1,0 +1,354 @@
+{
+  "global_layer": {
+    "context": "A single continuous, unstaged-looking take inside a small independent coffee shop on a rainy weekday afternoon, filmed like observational documentary footage.",
+    "description": "A young woman sits alone at a small wooden table beside a rain-streaked window. She stirs a flat white, sets the spoon down, lifts the cup with both hands, takes a slow sip, glances out at the wet street and then down at her cup with a small private smile, and quietly says that it is really good.",
+    "aesthetics": {
+      "style": "photorealistic live-action footage, naturalistic documentary cinematography shot on a full-frame cinema camera, no stylization, no illustration or CGI look",
+      "contrast": "low to moderate, soft roll-off in the highlights of the window, open detailed shadows in the interior",
+      "saturation": "restrained, true-to-life saturation with a slightly muted, neutral color grade and accurate natural skin tones",
+      "color_scheme": "soft grey-blue daylight from the window, warm tungsten amber from the pendant lamps deep in the room, cream wool, pale oak and matte white ceramic",
+      "mood_atmosphere": "quiet, cosy, unhurried, a little introspective"
+    },
+    "audio_baseline": {
+      "ambience": "a calm coffee shop interior: a low, indistinct murmur of a few distant conversations, steady soft rain against the window glass, a faint mellow acoustic guitar track playing quietly from a small speaker, the low hum of a refrigerator",
+      "dialogue": {
+        "language": "English",
+        "speaker_tags": [
+          "<subject 1>"
+        ]
+      }
+    },
+    "objects_static": [
+      {
+        "object_id": "<object 1>",
+        "description": "a flat white in a wide ceramic cup on a matching saucer",
+        "shape_and_color": "a low, wide matte white cup with a thick rim on a white saucer, the coffee a warm hazelnut brown with a clear white rosetta of latte art on the surface",
+        "texture": "smooth matte glaze, fine glossy microfoam with tiny bubbles at the rim, a thin wisp of steam",
+        "relative_size": "small, about the width of her spread hand",
+        "position": "on the table directly in front of her, lower center of frame",
+        "orientation": "handle pointing to frame right"
+      },
+      {
+        "object_id": "<object 2>",
+        "description": "a small stainless steel teaspoon",
+        "shape_and_color": "a slim brushed-steel teaspoon with a rounded bowl",
+        "texture": "brushed metal with a soft dull reflection of the window",
+        "relative_size": "very small",
+        "position": "in the cup at the start, later resting on the saucer",
+        "orientation": "handle angled toward her right hand"
+      },
+      {
+        "object_id": "<object 3>",
+        "description": "an open paperback novel lying face down, spine up",
+        "shape_and_color": "a well-read paperback with a faded teal cover and creased white spine",
+        "texture": "soft worn card cover, slightly curled page edges",
+        "relative_size": "about the size of her forearm",
+        "position": "on the table at frame left, beside her elbow",
+        "orientation": "tented open, spine toward camera"
+      },
+      {
+        "object_id": "<object 4>",
+        "description": "a half-eaten almond croissant on a small plate",
+        "shape_and_color": "a golden-brown croissant with flaked almonds and a dusting of icing sugar on a small speckled stoneware plate",
+        "texture": "flaky layered pastry, scattered crumbs and sugar on the plate",
+        "relative_size": "small",
+        "position": "on the table at frame right, slightly out of focus",
+        "orientation": "torn end facing camera"
+      },
+      {
+        "object_id": "<object 5>",
+        "description": "a tall single-pane window streaked with rain",
+        "shape_and_color": "a large black steel-framed window, the glass covered in fine droplets and slow vertical rivulets",
+        "texture": "wet glass with beads of water catching the light",
+        "relative_size": "fills the left third of the frame from top to bottom",
+        "position": "frame left, immediately beside the table",
+        "orientation": "running away from camera at a slight angle"
+      }
+    ],
+    "video_metadata": {
+      "duration": 10.0,
+      "aspect_ratio": "16:9"
+    },
+    "lighting_baseline": {
+      "conditions": "overcast rainy-day daylight as the key light, soft and diffuse, with dim warm practical lamps in the background",
+      "direction": "cool soft window light from frame left across her face, a gentle warm rim on her hair and shoulder from pendant lamps behind and to the right",
+      "shadows": "very soft, gradual shadows on the right side of her face and under her chin, no hard edges",
+      "source_consistency": "the daylight level and color stay constant for the whole take; the background lamps do not flicker"
+    },
+    "environment_baseline": {
+      "background_setting": "a narrow, lived-in neighbourhood cafe: an exposed red-brick wall with a chalkboard menu, pale oak shelves holding bags of coffee beans, stacked cups and trailing pothos plants, three bare-filament pendant lamps over a tiled counter, and a chrome two-group espresso machine with a barista working behind it, all softly out of focus; outside the window a grey street with blurred passing umbrellas and the smeared red and white lights of slow traffic"
+    },
+    "alive_subjects_static": [
+      {
+        "subject_id": "<subject 1>",
+        "description": "a young woman sitting at a window table",
+        "position": "frame center and slightly right, seated, visible from the table edge to just above her head",
+        "orientation": "three-quarter view, body angled toward the window at frame left, face turned slightly toward camera",
+        "visual_attributes": {
+          "gender": "female",
+          "ethnicity": "white European",
+          "age_group": "early twenties",
+          "facial_features": "oval face, hazel-green eyes, light natural freckles across the nose and cheeks, soft straight eyebrows, unglossed lips, visible natural skin texture with no heavy makeup",
+          "clothing": "an oversized cream cable-knit wool sweater with the sleeves pushed halfway up her forearms, a thin gold chain necklace just visible at the collar",
+          "appearance_details": "chestnut-brown hair in a loose low bun with several fine strands falling by her temples and one tucked behind her ear, small gold hoop earrings, short unpainted nails, a slim silver ring on her right index finger"
+        }
+      },
+      {
+        "subject_id": "<subject 2>",
+        "description": "a barista working behind the counter in the deep background",
+        "position": "far background at frame right, behind the espresso machine",
+        "orientation": "side-on to camera, facing the machine",
+        "visual_attributes": {
+          "gender": "male",
+          "ethnicity": "South Asian",
+          "age_group": "thirties",
+          "facial_features": "short dark beard, heavily out of focus",
+          "clothing": "a charcoal apron over a dark t-shirt",
+          "appearance_details": "only a soft blurred shape, never in focus"
+        }
+      }
+    ],
+    "camera_cinematography": {
+      "overall_camera_style": "single continuous shot on a tripod with a very slow, almost imperceptible push-in, observational and unobtrusive",
+      "default_depth_of_field": "shallow, her eyes and hands tack sharp, the cafe interior and the street dissolving into soft round bokeh",
+      "lens_focal_length": "50mm"
+    }
+  },
+  "dynamic_layer": {
+    "timeline_segments": [
+      {
+        "segment_basic_info": {
+          "timestamp_range": "00:00.0-00:05.0",
+          "segment_description": "She stirs the coffee twice with the teaspoon, taps it lightly on the rim and lays it on the saucer, then wraps both hands around the cup and lifts it toward her face, breathing in the steam.",
+          "active_background": "raindrops slide slowly down the window; blurred figures with umbrellas pass outside; the barista in the background tamps and locks a portafilter",
+          "camera_delta": {
+            "focus": "on her hands and the cup at first, easing up to her eyes as the cup rises",
+            "camera_position": "eye level with her, across the table, about one and a half meters away",
+            "composition": "medium close-up, her face in the upper right third, the cup in the lower center, the wet window filling the left third",
+            "camera_movement": {
+              "type": "push-in",
+              "direction": "straight toward her",
+              "intensity": "very slow and smooth"
+            }
+          }
+        },
+        "objects": [
+          {
+            "object_id": "<object 2>",
+            "timestamp": "00:00.0-00:03.0",
+            "number_of_objects": 1,
+            "dynamic_state": {
+              "state_change": "the teaspoon circles in the cup, is tapped on the rim and is placed on the saucer",
+              "motion_detail": "two slow clockwise turns that swirl the rosetta into soft marbled streaks, one light tap, then it is set down with the bowl facing up"
+            },
+            "spatial_position": {
+              "location": "lower center of frame",
+              "relative_size": "very small",
+              "orientation": "held between her right thumb and forefinger"
+            }
+          },
+          {
+            "object_id": "<object 1>",
+            "timestamp": "00:03.0-00:05.0",
+            "number_of_objects": 1,
+            "dynamic_state": {
+              "state_change": "the cup is lifted off the saucer toward her mouth",
+              "motion_detail": "the surface of the coffee tilts and trembles slightly; a thin ribbon of steam curls up and drifts toward the window"
+            },
+            "spatial_position": {
+              "location": "rising from lower center to mid frame",
+              "relative_size": "small",
+              "orientation": "held level in both hands"
+            }
+          }
+        ],
+        "alive_subjects": [
+          {
+            "subject_id": "<subject 1>",
+            "timestamp": "00:00.0-00:05.0",
+            "number_of_subjects": 1,
+            "spatial_position": {
+              "location": "center-right of frame",
+              "relative_size": "head and shoulders fill about half the frame height",
+              "orientation": "three-quarter view, eyes lowered to the cup"
+            },
+            "action": {
+              "primary_action": "stirring her coffee, setting the spoon down, then lifting the cup in both hands",
+              "body_configuration": "seated upright but relaxed, left forearm resting on the table, shoulders slightly rounded inside the loose sweater",
+              "motion_detail": "her right wrist rotates gently as she stirs; a loose strand of hair sways as she tilts her head; her fingers overlap around the warm cup and the knit cuffs bunch at her wrists; she blinks naturally and breathes in, her chest rising slightly",
+              "interaction": "fingers wrap the cup, thumbs resting on the rim side nearest her",
+              "facial_expression": "calm and absorbed, eyes soft and lowered, lips closed, the hint of a smile as the steam reaches her face"
+            }
+          },
+          {
+            "subject_id": "<subject 2>",
+            "timestamp": "00:00.0-00:05.0",
+            "number_of_subjects": 1,
+            "spatial_position": {
+              "location": "far background, frame right",
+              "relative_size": "tiny and blurred",
+              "orientation": "side-on"
+            },
+            "action": {
+              "primary_action": "preparing an espresso",
+              "body_configuration": "standing at the machine, one arm moving",
+              "motion_detail": "a soft out-of-focus shape that shifts slightly; a pale plume of steam rises beside it",
+              "interaction": "works the espresso machine",
+              "facial_expression": "not visible"
+            }
+          }
+        ],
+        "text_render": [],
+        "causal_events": [
+          {
+            "event_id": "event 1",
+            "timestamp_range": "00:00.4-00:02.2",
+            "trigger": "the teaspoon moves through the coffee",
+            "effect_outcome": "the white latte art stretches and folds into pale brown swirls",
+            "physics": "the microfoam is dragged by the spoon and mixes gradually into the darker coffee beneath"
+          }
+        ],
+        "audio": {
+          "dialogue_lines": [],
+          "ambience_deltas": [
+            {
+              "timestamp_range": "00:00.0-00:05.0",
+              "ambience": "the room tone holds steady and quiet under the close, delicate sounds at her table"
+            }
+          ],
+          "special_audio_events": [
+            {
+              "timestamp": "00:00.4-00:02.2",
+              "sound_description": "a soft, close ceramic ting-ting of a metal teaspoon brushing the inside of the cup as it stirs",
+              "visual_sync": "matches each turn of the spoon"
+            },
+            {
+              "timestamp": "00:02.5",
+              "sound_description": "one light, clear tap of the spoon on the cup rim",
+              "visual_sync": "matches the spoon touching the rim"
+            },
+            {
+              "timestamp": "00:02.9",
+              "sound_description": "a quiet metallic clink as the spoon is laid on the saucer",
+              "visual_sync": "matches the spoon coming to rest"
+            },
+            {
+              "timestamp": "00:03.4-00:04.8",
+              "sound_description": "in the background, a muffled hiss of a steam wand from the espresso machine, rising and fading",
+              "visual_sync": "matches the pale plume of steam behind the counter"
+            }
+          ]
+        }
+      },
+      {
+        "segment_basic_info": {
+          "timestamp_range": "00:05.0-00:10.0",
+          "segment_description": "She takes a slow sip, lowers the cup a little and looks out through the rain-streaked window, then looks back down into the cup with a small private smile, says quietly that it is really good, and sets the cup back on its saucer.",
+          "active_background": "a red bus passes outside as a long soft blur of color behind the wet glass; droplets keep running down the pane; the barista moves out of frame",
+          "camera_delta": {
+            "focus": "held on her eyes",
+            "camera_position": "eye level, slightly closer than before",
+            "composition": "close-up, her face and the raised cup filling the right two thirds of the frame, the window and its droplets soft on the left",
+            "camera_movement": {
+              "type": "push-in",
+              "direction": "straight toward her",
+              "intensity": "very slow, settling to a stop by the end"
+            }
+          }
+        },
+        "objects": [
+          {
+            "object_id": "<object 1>",
+            "timestamp": "00:05.0-00:10.0",
+            "number_of_objects": 1,
+            "dynamic_state": {
+              "state_change": "the cup tilts for a sip, lowers, and is finally placed back on the saucer",
+              "motion_detail": "a faint line of milk foam is left on the inside of the rim; the cup meets the saucer gently and turns a few degrees"
+            },
+            "spatial_position": {
+              "location": "at her lips, then chest height, then back on the table",
+              "relative_size": "small",
+              "orientation": "tilted toward her, then level"
+            }
+          },
+          {
+            "object_id": "<object 5>",
+            "timestamp": "00:06.0-00:08.0",
+            "number_of_objects": 1,
+            "dynamic_state": {
+              "state_change": "a blurred red bus passes behind the wet glass",
+              "motion_detail": "the red shape slides left to right and its reflection ripples across the droplets"
+            },
+            "spatial_position": {
+              "location": "left third of frame",
+              "relative_size": "large",
+              "orientation": "unchanged"
+            }
+          }
+        ],
+        "alive_subjects": [
+          {
+            "subject_id": "<subject 1>",
+            "timestamp": "00:05.0-00:10.0",
+            "number_of_subjects": 1,
+            "spatial_position": {
+              "location": "center-right of frame",
+              "relative_size": "her face fills about half the frame height",
+              "orientation": "turns from the cup toward the window at frame left, then back down to the cup"
+            },
+            "action": {
+              "primary_action": "sipping, gazing out of the window, smiling, speaking one short line, and putting the cup down",
+              "body_configuration": "elbows on the table, cup held in both hands near her chin, shoulders relaxing as she exhales",
+              "motion_detail": "her throat moves with a small swallow; her eyes lift and track the passing bus, the cool window light catching the hazel of her irises; the corners of her mouth rise; her lips move clearly as she speaks; she lowers the cup with both hands",
+              "interaction": "sets the cup back onto its saucer and keeps her fingertips resting on it",
+              "facial_expression": "content and slightly amused, eyebrows lifting a little as she tastes the coffee, a small closed-mouth smile that opens briefly when she speaks"
+            }
+          }
+        ],
+        "text_render": [],
+        "causal_events": [
+          {
+            "event_id": "event 2",
+            "timestamp_range": "00:09.0-00:09.6",
+            "trigger": "she lowers the cup onto the saucer",
+            "effect_outcome": "the coffee surface ripples once and settles",
+            "physics": "the small impact sends a single concentric ripple across the liquid"
+          }
+        ],
+        "audio": {
+          "dialogue_lines": [
+            {
+              "timestamp": "00:07.6-00:08.8",
+              "speaker": "<subject 1>",
+              "text": "Mm. That's really good.",
+              "delivery": "soft and low, almost to herself, warm, with a small smile in the voice, close to the microphone"
+            }
+          ],
+          "ambience_deltas": [
+            {
+              "timestamp_range": "00:05.0-00:10.0",
+              "ambience": "the rain on the glass grows very slightly heavier; a low rumble of a bus passes outside and fades"
+            }
+          ],
+          "special_audio_events": [
+            {
+              "timestamp": "00:05.3-00:06.0",
+              "sound_description": "a small, quiet sip and a soft swallow",
+              "visual_sync": "matches the cup at her lips"
+            },
+            {
+              "timestamp": "00:06.2-00:08.0",
+              "sound_description": "the muffled, low engine hum and wet tyre hiss of a bus passing outside the window",
+              "visual_sync": "matches the red blur crossing the glass"
+            },
+            {
+              "timestamp": "00:09.3",
+              "sound_description": "a soft ceramic tap as the cup settles on the saucer",
+              "visual_sync": "matches the cup base touching down"
+            }
+          ]
+        }
+      }
+    ]
+  }
+}
