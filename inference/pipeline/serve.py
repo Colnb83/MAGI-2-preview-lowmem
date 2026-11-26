@@ -18,6 +18,9 @@ How the ranks stay in lockstep
   message there (atomic rename); every rank then runs the same job.
 * Each job starts with a token all-reduce (a barrier that also proves the
   ranks agree on the sequence number).
+* Stop: create ``<serve-dir>/stop`` (what ``serve_local_2gpu.sh`` does) or send
+  SIGTERM/SIGINT. A running job is cancelled at its next step boundary, rank 0
+  publishes a ``shutdown`` message and every rank exits 0.
 * Cancel: the engine calls a progress hook on every rank at the same points
   (stage start, before every denoising step). In the hook rank 0 broadcasts a
   continue/cancel flag through the world process group, so every rank raises at
@@ -128,6 +131,9 @@ class Service:
             "fp8" if os.environ.get("MAGI2_MOE_FP8", "0") == "1" else "bf16"
         )
         self.jobs_dir = os.path.join(serve_dir, "jobs")
+        # Creating this file asks for a clean stop without signalling torchrun
+        # (which would make it print a traceback and exit 1).
+        self.stop_file = os.path.join(serve_dir, "stop")
         self.keep = keep
         self.cond = threading.Condition()
         self.jobs: dict[str, Job] = {}
@@ -206,10 +212,16 @@ class Service:
         with self.cond:
             self.loaded = True
 
+    def _poll_stop_file(self) -> None:
+        if not self.shutdown.is_set() and os.path.exists(self.stop_file):
+            self.shutdown.set()
+            log("stop file found: shutting down (a running job is cancelled at its next step boundary)")
+
     def next_job(self) -> "Job | None":
         """Block (no collective involved) until a job is queued; None on shutdown."""
         with self.cond:
             while True:
+                self._poll_stop_file()
                 if self.shutdown.is_set():
                     while self.queue:
                         self._finish_locked(self.jobs[self.queue.popleft()], "cancelled", None, None)
@@ -224,6 +236,7 @@ class Service:
                 self.cond.wait(0.25)
 
     def cancel_wanted(self, job: Job) -> bool:
+        self._poll_stop_file()
         return job.cancel_requested or self.shutdown.is_set()
 
     def progress(self, job: Job, stage: str, step: int, total: int) -> None:
