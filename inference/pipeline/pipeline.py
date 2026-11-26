@@ -71,8 +71,11 @@ class Magi2Pipeline:
         num_inference_steps: Optional[int] = None,
         magi2_refiner_num_inference_steps: Optional[int] = None,
     ):
-        """Run a single offline inference job."""
-        self.evaluator.run(
+        """Run a single offline inference job.
+
+        Returns what ``Magi2Evaluator.run`` returns.
+        """
+        return self.evaluator.run(
             prompt=prompt,
             image_path=image_path,
             save_path_prefix=save_path_prefix,
@@ -140,7 +143,12 @@ class Magi2Evaluator:
         num_inference_steps: Optional[int] = None,
         magi2_refiner_num_inference_steps: Optional[int] = None,
     ):
-        """Run full inference: text encode -> denoise -> VAE decode -> save."""
+        """Run full inference: text encode -> denoise -> VAE decode -> save.
+
+        Returns ``(video_np, audio_np, output_fps, audio_sample_rate)`` as written to
+        the mp4 (uint8 ``[T, H, W, 3]`` frames, float waveform or None) on the rank
+        that saved it, and None on the other ranks.
+        """
         steps = num_inference_steps or self.config.num_inference_steps
         refiner_steps = magi2_refiner_num_inference_steps or self.config.magi2_refiner_num_inference_steps
 
@@ -178,8 +186,11 @@ class Magi2Evaluator:
                     self.inference_engine.audio_vae.sample_rate,
                 )
             print_rank_0(f"[magi2] Video saved: {save_path_prefix}.mp4")
+            sample_rate = self.inference_engine.audio_vae.sample_rate if audio_np is not None else None
+            return video_np, audio_np, output_fps, sample_rate
         else:
             print_rank_0(f"[magi2] Rank {rank}: not leader, skip save")
+            return None
 
     @staticmethod
     def _resize_video(
