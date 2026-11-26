@@ -2278,3 +2278,11 @@ class Transformer(torch.nn.Module):
         x_out = ulysses_scheduler().undispatch(x_out)
 
         return x_out
+
+
+if _env_flag("MAGI2_REFINER_LOWMEM", False):
+    # Opt-in memory-bounded forward for one-card 1080p (same maths, run in
+    # sequence slices and head groups). Unset: nothing above is touched.
+    from inference.model.refiner_lowmem import install as _install_lowmem
+
+    _install_lowmem(Transformer)
