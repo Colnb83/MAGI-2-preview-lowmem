@@ -212,14 +212,26 @@ def reload_preview_experts_(model: torch.nn.Module, engine_config: EngineConfig)
     moes = [m for m in model.modules() if isinstance(m, CoreMultiHeadMoE)]
     if not any(m.expert_storage_released() for m in moes):
         return False
-    for m in moes:
-        m.restore_expert_storage_()
-    if env_is_true("SKIP_LOAD_MODEL"):
+    try:
         for m in moes:
-            for name in m._EXPERT_PARAM_NAMES:
-                getattr(m, name).zero_()
-    else:
-        stream_load_magi2_model_(model, engine_config, only_suffixes=_EXPERT_WEIGHT_SUFFIXES)
+            m.restore_expert_storage_()
+        if env_is_true("SKIP_LOAD_MODEL"):
+            for m in moes:
+                for name in m._EXPERT_PARAM_NAMES:
+                    getattr(m, name).zero_()
+        else:
+            stream_load_magi2_model_(model, engine_config, only_suffixes=_EXPERT_WEIGHT_SUFFIXES)
+    except BaseException:
+        # A partial reload must not look complete: ``expert_storage_released`` only
+        # tests the storage size, so a long-lived caller (the service) would skip
+        # the reload on its next job and run with uninitialised experts. Release
+        # everything again so the next attempt reloads from scratch, then re-raise.
+        for m in moes:
+            try:
+                m.release_expert_storage_()
+            except Exception:  # noqa: BLE001 - best effort; the original error matters
+                pass
+        raise
     return True
 
 
