@@ -187,8 +187,12 @@ differences between any two runs are expected.
 - **Native ComfyUI pack:** tested only over the HTTP API in an isolated instance, not in
   your real ComfyUI with your other custom nodes loaded, and not in a browser. Image input
   is untested, and image-to-video is not implemented in the model workflow (the pipeline
-  node has it). The pack is self-contained (the fork's inference code is vendored) and has
-  a licence and requirements file, but nothing has been pushed anywhere.
+  node has it). Since then: image-to-video was added to the model workflow and checked
+  against the pipeline, and the pack (self-contained: the fork's inference code is vendored)
+  was pushed on 26 Nov to the PRIVATE repository
+  `https://github.com/Colnb83/comfyui-magi2-native` (branch `master`) at your request. The
+  fork itself (`wt-integ`) has not been pushed anywhere. The UI-format workflow files were
+  generated, not opened in a browser.
 - **`cfg_rescale` 0.7:** in your viewing of the coffee-shop clips it gave more realistic
   background motion, and in one clip the subject stopped lip-syncing; not established whether
   that is the setting or the seed. Default stays 0. Clips: `clips/coffee_seed4[34]_*.mp4`.
