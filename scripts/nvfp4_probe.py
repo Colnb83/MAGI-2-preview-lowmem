@@ -499,6 +499,52 @@ def cmd_crosscheck(args) -> dict:
     return res
 
 
+def cmd_pr24check(args) -> dict:
+    """Compare with upstream PR #24's packer (inference/flash_mh_moe/nvfp4_pack.py, extracted
+    from branch pr24 into --pr24-dir; pure torch, CPU)."""
+    torch = T()
+    sys.path.insert(0, args.pr24_dir)
+    from inference.flash_mh_moe.nvfp4_pack import pack_nvfp4
+
+    res = {"cases": []}
+    lut = e2m1_lut("cpu")
+    for layer, name, experts in ((2, "W_gate", (0, 1, 2)), (19, "W_up", (700, 3071)), (19, "W_down", (5, 1500, 3000)),
+                                 (37, "W_down", (100, 2000)), (34, "W_gate", (9, 2222))):
+        w2d = _real_sample(args.ckpt, layer, name, experts)  # [n*out, in] bf16
+        n = len(experts)
+        x = w2d.view(n, -1, w2d.shape[-1])  # [n, out, in]
+        fp4, sf, gs = pack_nvfp4(x.transpose(1, 2))  # PR takes the model layout [g, K=in, N=out]
+        rows, cols = x.shape[1], x.shape[2]
+        xb = x.float().view(n, rows, cols // BLOCK, BLOCK)
+        s_comfy = default_scale(xb.abs().amax(dim=(1, 2, 3))).reshape(n, 1, 1)
+        s_pr = gs.view(n, 1, 1)
+        out = {"case": f"L{layer}.{name} experts {experts}", "fp4_shape": list(fp4.shape), "sf_shape": list(sf.shape), "gs_shape": list(gs.shape)}
+        out["scale_equal_comfy_default"] = bool(torch.equal(s_comfy, s_pr))
+        out["scale_max_rel_diff"] = float(((s_comfy - s_pr).abs() / s_pr).max())
+        # with the PR's own fp32 scale: my block codes and E2M1 codes vs the PR's bytes
+        bcode = nvfp4_amax_block_codes(xb, s_pr)
+        out["block_scales_equal_given_pr_scale"] = bool(torch.equal(bcode.to(torch.uint8), sf.view(torch.uint8)))
+        mine = nvfp4_codes(xb, s_pr, bcode).view(n, rows, cols)
+        pr = torch.stack([fp4 & 15, fp4 >> 4], dim=-1).view(n, rows, cols)  # element 2i in the LOW nibble
+        diff = mine != pr
+        out["codes_total"] = int(mine.numel())
+        out["codes_differ"] = int(diff.sum())
+        ratio = (xb / (s_pr * e4m3_table("cpu")[bcode]).unsqueeze(-1)).view(n, rows, cols)[diff].abs()
+        ties = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0])
+        out["differing_codes_all_exact_ties"] = bool(diff.sum() == 0 or (ratio[:, None] - ties[None]).abs().min(dim=1).values.max() == 0)
+        out["differing_codes_value_pairs"] = sorted({(float(lut[a]), float(lut[b])) for a, b in zip(mine[diff].long().tolist()[:5000], pr[diff].long().tolist()[:5000])})
+        # value-level: PR codes with comfy-default scale -> how far from my comfy-compatible result
+        d_pr = nvfp4_values(pr.view(n, rows, cols // BLOCK, BLOCK), s_pr, sf.view(torch.uint8).long())
+        bc_c = nvfp4_amax_block_codes(xb, s_comfy)
+        d_me = nvfp4_values(nvfp4_codes(xb, s_comfy, bc_c), s_comfy, bc_c)
+        out["rel_fro_err_pr24"] = float((d_pr - xb).double().norm() / xb.double().norm())
+        out["rel_fro_err_comfy_per_expert"] = float((d_me - xb).double().norm() / xb.double().norm())
+        out["rel_diff_between_the_two_dequants"] = float((d_pr - d_me).double().norm() / xb.double().norm())
+        res["cases"].append(out)
+        print(out)
+    return res
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 #  weights: error on the real expert tensors + MoE output error
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1234,12 +1280,15 @@ def main(argv=None) -> int:
     p.add_argument("--layer", type=int, default=19)
     p.add_argument("--experts", type=int, default=1536)
     p.add_argument("--calls", type=int, default=10)
+    p = common(sub.add_parser("pr24check"))
+    p.add_argument("--ckpt", required=True)
+    p.add_argument("--pr24-dir", required=True, help="dir holding inference/flash_mh_moe/nvfp4_{pack,fake}.py from branch pr24")
     p = common(sub.add_parser("caps"))
     p.add_argument("--gpu", action="store_true")
     args = ap.parse_args(argv)
 
     result = {"anatomy": cmd_anatomy, "crosscheck": cmd_crosscheck, "weights": cmd_weights, "size": cmd_size,
-              "dequant": cmd_dequant, "caps": cmd_caps}[args.cmd](args)
+              "dequant": cmd_dequant, "caps": cmd_caps, "pr24check": cmd_pr24check}[args.cmd](args)
     result["argv"] = sys.argv[1:]
     if args.json:
         Path(args.json).parent.mkdir(parents=True, exist_ok=True)
