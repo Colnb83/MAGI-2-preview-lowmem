@@ -14,6 +14,8 @@
 
 from typing import Optional
 
+import os
+
 import torch
 import torch.distributed as dist
 
@@ -44,18 +46,24 @@ class DistBroadcaster:
     dtype: Optional[torch.dtype] = None
 
     def __init__(self, src_rank: int, group: dist.ProcessGroup, dtype: Optional[torch.dtype] = None):
-        assert torch.distributed.is_available() and torch.distributed.is_initialized()
-        assert group is not None
+        # MAGI2_NO_DIST=1: single process without torch.distributed; this
+        # object degenerates to an identity on the (only) source rank.
+        self.no_dist = os.environ.get("MAGI2_NO_DIST", "0") == "1" and not dist.is_initialized()
+        if not self.no_dist:
+            assert torch.distributed.is_available() and torch.distributed.is_initialized()
+            assert group is not None
         self.src_rank = src_rank
         self.group = group
         self.dtype = dtype
 
     @property
     def is_src_rank(self) -> bool:
+        if self.no_dist:
+            return True
         return self.src_rank == dist.get_rank()
 
     def broadcast(self, tensor: Optional[torch.Tensor]) -> torch.Tensor:
-        if dist.get_world_size(self.group) == 1:
+        if self.no_dist or dist.get_world_size(self.group) == 1:
             assert tensor is not None, "tensor must not be None when broadcasting to a single rank"
             return tensor
         device = torch.device("cuda", torch.cuda.current_device())
