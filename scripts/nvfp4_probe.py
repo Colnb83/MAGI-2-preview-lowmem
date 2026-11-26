@@ -1126,6 +1126,70 @@ def cmd_realinputs(args) -> dict:
     return res
 
 
+def cmd_filecheck(args) -> dict:
+    """Pre-quantised checkpoint vs quantise-at-load with the same block-scale rule: for each
+    layer and each EP rank's half, the model's stored codes/scales and its dequantised bf16
+    weights must be identical.  Also checks that non-expert tensors are byte-identical."""
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    torch = T()
+    from safetensors import safe_open
+
+    dev = torch.device("cuda")
+    manifest = json.load(open(os.path.join(args.nvfp4, "nvfp4_manifest.json")))
+    rule = manifest["quantiser"]["block_scale_rule"]
+    src_map = json.load(open(os.path.join(args.ckpt, "model.safetensors.index.json")))["weight_map"]
+    dst_map = json.load(open(os.path.join(args.nvfp4, "model.safetensors.index.json")))["weight_map"]
+    res = {"block_scale_rule": rule, "layers": {}}
+    os.environ["MAGI2_NVFP4_BLOCK_SCALE"] = rule
+    ok_all = True
+    for layer in [int(v) for v in args.layers.split(",")]:
+        L = {}
+        for rank in (0, 1):
+            m_load = _build_moe("nvfp4", 6, dev)
+            m_file = _build_moe("nvfp4", 6, dev)
+            for name in EXPERT_NAMES:
+                key = f"block.layers.{layer}.mlp.moe_mlp.{name}"
+                with safe_open(os.path.join(args.ckpt, src_map[key]), framework="pt") as h:
+                    m_load.load_expert_weight_(name, h.get_slice(key)[rank * 1536 : (rank + 1) * 1536].to(dev))
+                with safe_open(os.path.join(args.nvfp4, dst_map[key + ".weight"]), framework="pt") as h:
+                    parts = [h.get_slice(key + sfx)[rank * 1536 : (rank + 1) * 1536] for sfx in (".weight", ".weight_scale", ".weight_scale_2")]
+                    cq = json.loads(bytes(h.get_tensor(key + ".comfy_quant").tolist()).decode())
+                m_file.load_expert_nvfp4_(name, *parts)
+                same = (torch.equal(getattr(m_load, name), getattr(m_file, name))
+                        and torch.equal(getattr(m_load, name + "_bscale"), getattr(m_file, name + "_bscale"))
+                        and torch.equal(getattr(m_load, name + "_scale"), getattr(m_file, name + "_scale")))
+                same_deq = torch.equal(m_load._expert_weight(name), m_file._expert_weight(name))
+                L[f"rank{rank}.{name}"] = {"stored_identical": bool(same), "dequant_identical": bool(same_deq), "comfy_quant": cq}
+                ok_all &= bool(same and same_deq and cq == {"format": "nvfp4", "num_experts": 3072})
+            del m_load, m_file
+        # router tensors of this layer: unchanged copy
+        for name in ("gate", "router.expert_bias", "router.expert_bias_ema"):
+            key = f"block.layers.{layer}.mlp.moe_mlp.{name}"
+            with safe_open(os.path.join(args.ckpt, src_map[key]), framework="pt") as h1, safe_open(os.path.join(args.nvfp4, dst_map[key]), framework="pt") as h2:
+                a, b = h1.get_tensor(key), h2.get_tensor(key)
+                eq = a.dtype == b.dtype and torch.equal(a, b)
+            L[name + "_unchanged"] = bool(eq)
+            ok_all &= bool(eq)
+        res["layers"][str(layer)] = L
+        print(f"layer {layer}: " + " ".join(f"{k}={'ok' if (v is True or (isinstance(v, dict) and v['stored_identical'] and v['dequant_identical'])) else 'FAIL'}" for k, v in L.items()), flush=True)
+    if args.all_other_tensors:
+        n = bad = 0
+        for key, shard in src_map.items():
+            if key.endswith(tuple("moe_mlp." + e for e in EXPERT_NAMES)):
+                continue
+            with safe_open(os.path.join(args.ckpt, shard), framework="pt") as h1, safe_open(os.path.join(args.nvfp4, dst_map[key]), framework="pt") as h2:
+                a, b = h1.get_tensor(key), h2.get_tensor(key)
+            n += 1
+            bad += not (a.dtype == b.dtype and a.shape == b.shape and torch.equal(a, b))
+        res["non_expert_tensors"] = {"compared": n, "different": bad}
+        ok_all &= bad == 0
+        print("non-expert tensors:", res["non_expert_tensors"])
+    res["all_identical"] = bool(ok_all)
+    print("ALL IDENTICAL:", ok_all)
+    return res
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 #  size
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1521,6 +1585,11 @@ def main(argv=None) -> int:
     p.add_argument("--ckpt", required=True)
     p.add_argument("--dump-dir", required=True)
     p.add_argument("--first-moe-layer", type=int, default=2, help="layer of MoE module 0 (creation order)")
+    p = common(sub.add_parser("filecheck"))
+    p.add_argument("--ckpt", required=True)
+    p.add_argument("--nvfp4", required=True, help="pre-quantised preview dir")
+    p.add_argument("--layers", default="2,19,37")
+    p.add_argument("--all-other-tensors", action="store_true")
     p = common(sub.add_parser("size"))
     p.add_argument("--anatomy", required=True)
     p = common(sub.add_parser("dequant"))
@@ -1536,7 +1605,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     result = {"anatomy": cmd_anatomy, "crosscheck": cmd_crosscheck, "weights": cmd_weights, "size": cmd_size,
-              "dequant": cmd_dequant, "caps": cmd_caps, "pr24check": cmd_pr24check, "impl": cmd_impl, "realinputs": cmd_realinputs}[args.cmd](args)
+              "dequant": cmd_dequant, "caps": cmd_caps, "pr24check": cmd_pr24check, "impl": cmd_impl, "realinputs": cmd_realinputs, "filecheck": cmd_filecheck}[args.cmd](args)
     result["argv"] = sys.argv[1:]
     if args.json:
         Path(args.json).parent.mkdir(parents=True, exist_ok=True)
