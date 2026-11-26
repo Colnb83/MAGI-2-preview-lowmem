@@ -141,7 +141,7 @@ def _layer_forward(layer, hidden, cos_emb, sin_emb, perm, group_sizes, local_att
         kg = k_all[h0 // ratio:h1 // ratio].transpose(0, 1)
         vg = v_all[h0 // ratio:h1 // ratio].transpose(0, 1)
         if cfg.use_local_attn:
-            out, _ = torch.ops.magi2.flex_flash_attn_func(
+            out, _ = R._magi2_op("flex_flash_attn_func")(
                 qg, kg, vg,
                 local_attn_handler.q_ranges,
                 local_attn_handler.k_ranges,
@@ -150,7 +150,7 @@ def _layer_forward(layer, hidden, cos_emb, sin_emb, perm, group_sizes, local_att
                 bool(getattr(local_attn_handler, "auto_range_merge", False)),
             )
         else:
-            out = torch.ops.magi2.flash_attn_func(
+            out = R._magi2_op("flash_attn_func")(
                 qg.unsqueeze(0), kg.unsqueeze(0), vg.unsqueeze(0)
             ).squeeze(0)
         q_all[h0:h1] = out.transpose(0, 1)  # these queries are dead: reuse as output

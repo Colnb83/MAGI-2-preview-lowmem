@@ -32,10 +32,18 @@ from typing import (
 import torch
 import torch.nn as nn
 from einops import rearrange, repeat
-from flash_attn.layers.rotary import apply_rotary_emb
-from magi_compiler import magi_compile
-from magi_compiler.api import magi_register_custom_op
-from magi_compiler.config import CompileConfig
+from inference.utils.magi_compat import (
+    NO_MAGI_COMPILER,
+    magi_compile,
+    magi_register_custom_op,
+)
+
+try:
+    from flash_attn.layers.rotary import apply_rotary_emb
+except ImportError:
+    # No flash_attn (e.g. ComfyUI's Python): apply_rotary_emb_torch, the same
+    # maths in plain PyTorch, is bound to this name where it is defined below.
+    apply_rotary_emb = None
 from torch import Tensor
 from torch.nn import Parameter
 
@@ -882,6 +890,10 @@ def apply_rotary_emb_torch(x, cos, sin, interleaved=False):
     )
 
 
+if apply_rotary_emb is None:
+    apply_rotary_emb = apply_rotary_emb_torch
+
+
 def apply_keep_indices_nlc(x, pos_embed, keep_indices):
     pos_embed = pos_embed.unsqueeze(0).expand(x.shape[0], -1, -1)
     pos_embed = pos_embed.gather(
@@ -1189,11 +1201,25 @@ def flash_attn_func(
 
         return fa3_flash_attn_func(query, key, value)
     else:
-        from flash_attn.flash_attn_interface import (
-            flash_attn_func as fa2_flash_attn_func,
-        )
+        try:
+            from flash_attn.flash_attn_interface import (
+                flash_attn_func as fa2_flash_attn_func,
+            )
+        except ImportError:
+            # No flash_attn: PyTorch's built-in kernel, (B, S, H, D) layout.
+            return torch.nn.functional.scaled_dot_product_attention(
+                query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2)
+            ).transpose(1, 2)
 
         return fa2_flash_attn_func(query, key, value)
+
+
+def _magi2_op(name: str):
+    """The registered ``torch.ops.magi2`` op, or the plain function when
+    MAGI2_NO_MAGI_COMPILER=1 left the ops unregistered."""
+    if NO_MAGI_COMPILER:
+        return globals()[name]
+    return getattr(torch.ops.magi2, name)
 
 
 def _split_q_range_with_no_overlap(
@@ -1512,7 +1538,7 @@ def flash_attn_with_cp(
         k = k.unsqueeze(0)
         v = v.unsqueeze(0)
 
-    self_attn_out = torch.ops.magi2.flash_attn_func(q, k, v).squeeze(0)
+    self_attn_out = _magi2_op("flash_attn_func")(q, k, v).squeeze(0)
 
     if psm.get_world_size("cp") > 1:
         self_attn_out = scatter_seqlen_gather_head(
@@ -1568,7 +1594,7 @@ def flex_flash_attn_with_cp(
             [q, k, v], cp_split_sizes, psm.get_parallel_group("cp")
         )
 
-    out, _ = torch.ops.magi2.flex_flash_attn_func(
+    out, _ = _magi2_op("flex_flash_attn_func")(
         q,
         k,
         v,
@@ -2070,7 +2096,7 @@ class TransformerLayer(torch.nn.Module):
 keep_preview_model_once = True
 
 
-def config_patch(compile_config: CompileConfig) -> CompileConfig:
+def config_patch(compile_config: "CompileConfig") -> "CompileConfig":
     global keep_preview_model_once
     if keep_preview_model_once:
         keep_preview_model_once = False

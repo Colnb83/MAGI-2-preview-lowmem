@@ -17,8 +17,7 @@ from typing import List, Optional, Tuple, Union
 import json
 import torch
 import torch.nn as nn
-from diffusers.configuration_utils import ConfigMixin, register_to_config
-from diffusers.models.modeling_utils import ModelMixin
+from inference.utils.diffusers_compat import ConfigMixin, ModelMixin, register_to_config
 from einops import rearrange
 from inference.utils.magi_compat import magi_compile
 

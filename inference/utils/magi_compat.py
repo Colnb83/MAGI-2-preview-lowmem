@@ -15,7 +15,9 @@ environment that does not have MagiCompiler installed.
 import functools
 import os
 
-if os.environ.get("MAGI2_NO_MAGI_COMPILER", "0") == "1":
+NO_MAGI_COMPILER = os.environ.get("MAGI2_NO_MAGI_COMPILER", "0") == "1"
+
+if NO_MAGI_COMPILER:
 
     def magi_compile(obj=None, **kwargs):
         if obj is None:
@@ -31,4 +33,4 @@ if os.environ.get("MAGI2_NO_MAGI_COMPILER", "0") == "1":
 else:
     from magi_compiler import magi_compile, magi_register_custom_op  # noqa: F401
 
-__all__ = ["magi_compile", "magi_register_custom_op"]
+__all__ = ["NO_MAGI_COMPILER", "magi_compile", "magi_register_custom_op"]

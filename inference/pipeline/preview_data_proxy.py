@@ -79,7 +79,7 @@ import torch
 import torch.distributed as dist
 from einops import rearrange
 from torch.nn import functional as F
-from unfoldNd import UnfoldNd
+from inference.utils.unfold_compat import UnfoldNd
 
 from inference.common.magi2_config import DataProxyConfig
 from inference.infra.distributed import psm
