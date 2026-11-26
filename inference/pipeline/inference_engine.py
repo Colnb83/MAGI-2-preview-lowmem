@@ -183,6 +183,11 @@ class Magi2InferenceEngine:
                 f"cfg_rescale={self.cfg_config.cfg_rescale}"
             )
         self.sampler = Magi2PreviewSampler(self.model, self.data_proxy, self.device, self.dtype)
+        # Optional ``fn(stage, step, total_steps)`` called on every rank, at the same
+        # points, when a stage starts (step 0) and before each denoising step
+        # (step = steps already done). None: no-op. It may raise to abort the job.
+        self.progress_callback = None
+        self.sampler.step_callback = lambda step, total: self._notify("denoise", step, total)
         print_mem_info_rank_0("[magi2] after init")
 
         self.text_embedding_broadcaster = DistBroadcaster(
@@ -227,6 +232,10 @@ class Magi2InferenceEngine:
             f"preview={self._preview_mode.value} refiner={self._refiner_mode.value} "
             f"vae={self._vae_mode.value}"
         )
+
+    def _notify(self, stage: str, step: int = 0, total_steps: int = 0) -> None:
+        if self.progress_callback is not None:
+            self.progress_callback(stage, step, total_steps)
 
     def _resolve_lengths(self, seconds: float) -> tuple[int, int]:
         seconds = float(seconds)
@@ -431,6 +440,7 @@ class Magi2InferenceEngine:
                 magi2_refiner_num_inference_steps,
             )
 
+        self._notify("text_encode")
         OffloadUtils.maybe_load(self.model, self._preview_mode, self.device)
         self._maybe_reload_preview_experts()
 
@@ -697,6 +707,7 @@ class Magi2InferenceEngine:
         print_mem_info_rank_0("[magi2] before refiner denoise")
 
         for step_idx, t in enumerate(video_scheduler.timesteps, start=1):
+            self._notify("refine", step_idx - 1, len(video_scheduler.timesteps))
             if use_uncond_only:
                 v_cfg_video, v_cfg_audio = self._forward_magi2_refiner(
                     latent_video=latent_video,
@@ -778,6 +789,7 @@ class Magi2InferenceEngine:
         return result
 
     def post_process(self, latent_video: torch.Tensor, latent_audio: Optional[torch.Tensor] = None):
+        self._notify("decode")
         torch.cuda.empty_cache()
         latent_save_dir = os.environ.get("MAGI2_SAVE_LATENT_PATH")
         # Every rank reaches this with the same filename, so without the leader

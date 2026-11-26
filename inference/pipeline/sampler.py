@@ -55,6 +55,9 @@ class Magi2PreviewSampler:
         self.data_proxy = data_proxy
         self.device = device
         self.dtype = dtype
+        # Optional ``fn(step_index, total_steps)`` called on every rank before each
+        # denoising step (None: no-op). It may raise to abort the loop.
+        self.step_callback = None
 
     def forward(self, model_input: ModelInput) -> tuple[torch.Tensor, torch.Tensor]:
         model_input = self.data_proxy.process_input(model_input)
@@ -83,7 +86,9 @@ class Magi2PreviewSampler:
             progress = _magi2_profiler.iter_steps(
                 progress, total=len(sampler_input.video_t_list)
             )
-        for t, video_cfg, audio_cfg in progress:
+        for step_idx, (t, video_cfg, audio_cfg) in enumerate(progress):
+            if self.step_callback is not None:
+                self.step_callback(step_idx, len(sampler_input.video_t_list))
             model_input = self.prepare_model_input(
                 latent=latent,
                 audio_latent=audio_latent,
