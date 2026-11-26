@@ -1,0 +1,177 @@
+# MAGI-2 on BigDog: handover, 26 Nov 2026
+
+Everything is under `/home/colin/FASTSTORE/magi2/`. Nothing was pushed anywhere.
+
+## What works now
+
+1. **NVFP4 expert storage** in the fork, behind `MAGI2_MOE_QUANT=nvfp4` (unset = the old FP8
+   behaviour). Storage is 4-bit; the expert maths stays bf16.
+2. **A pre-quantised NVFP4 checkpoint**, `ckpt-nvfp4/preview/` (71.8 GB, 39 shards), written
+   by `scripts/quantize_nvfp4.py`; the fork loads it directly when `MAGI2_MOE_QUANT=nvfp4`.
+3. **A resident MAGI-2 service** (`scripts/serve_local_2gpu.sh`): loads the model once on
+   both GPUs and serves jobs over HTTP on `127.0.0.1:8189` (submit, progress, cancel, result).
+4. **A ComfyUI node pack**, `comfyui-magi2-api/`, that calls the service. It is installed in
+   your ComfyUI as one symlink (see "What I changed outside this directory").
+5. Proven end to end with real weights: ComfyUI `/prompt` -> node -> service -> a 100-step
+   540p clip from the NVFP4 checkpoint, in 23 min 53 s.
+
+## Use it (fish)
+
+Start the service (foreground; Ctrl-C stops it cleanly):
+
+```fish
+cd /home/colin/FASTSTORE/magi2/wt-integ
+env MAGI2_MOE_QUANT=nvfp4 scripts/serve_local_2gpu.sh --resolution 540p
+```
+
+It is ready about 15 s after start with the NVFP4 checkpoint (about 60 s with the old FP8
+path: leave `MAGI2_MOE_QUANT` out). Check it, or stop it from another terminal:
+
+```fish
+curl -sS http://127.0.0.1:8189/health
+/home/colin/FASTSTORE/magi2/wt-integ/scripts/serve_local_2gpu.sh --stop
+```
+
+In ComfyUI (restart it once so it picks up the node pack), category **MAGI-2**:
+
+- **MAGI-2 Generate (service)**: prompt (plain text, or the structured-caption JSON pasted
+  in), seed, steps, resolution, optional first-frame image. Outputs frames, audio, fps and
+  the path of the service's original mp4 (saved under ComfyUI's `output/MAGI-2/`).
+- Wire `frames`, `fps` and `audio` into core **Create Video** and then **Save Video**.
+- **MAGI-2 Service Status** shows the `/health` answer.
+- Guidance inputs at `-1` mean "service default" (5.0 video, 7.0 audio).
+
+A ready-made workflow in API format: `comfyui-magi2-api/workflows/magi2_service_api.json`.
+There is no drag-and-drop (UI format) workflow file; the graph is those four nodes.
+
+Without ComfyUI, the same service from the shell:
+
+```fish
+cd /home/colin/FASTSTORE/magi2/wt-integ
+scripts/magi2_client.py run --prompt-file prompts/fox_structured.json --steps 50 -o fox.mp4
+```
+
+One-shot run without the service, as before, now with NVFP4:
+
+```fish
+cd /home/colin/FASTSTORE/magi2/wt-integ
+env MAGI2_MOE_QUANT=nvfp4 scripts/run_local_2gpu.sh --resolution 540p --seed 42 --prompt-file prompts/fox_structured.json
+```
+
+## Numbers (540p, seed 42, `prompts/fox_structured.json`, this host)
+
+| Run | s/step | Clip time | Peak GiB (GPU0 / GPU1) |
+|---|---|---|---|
+| Baseline, FP8, 100 steps | 12.58 | 24 min 58 s | 83.3 / 86.4 |
+| FP8, 50 steps | 12.42 | 14 min 1 s | 83.3 / 86.8 |
+| FP8, 32 steps | 12.41 | 9 min 53 s | 83.3 / 86.4 |
+| NVFP4 (quantised at load), 100 steps | 11.71 | 23 min 18 s | 60.6 / 64.2 |
+| NVFP4 checkpoint, from ComfyUI through the service, 100 steps | about 11.7 | 23 min 53 s (ComfyUI prompt) | 60.6 / 63.6 |
+
+- The README's 17.4 s/step does not apply here: this machine does 12.6.
+- NVFP4 saves about 22.5 GiB per GPU and 0.9 s per step; the 11.71 against 12.58 comes
+  from two separate runs, not a controlled A/B.
+- Weight load: 60.5 s (FP8), 9.5 s (NVFP4 checkpoint).
+- The first job of every service process pays compilation again: first step 60 to 135 s,
+  first decode 45 to 156 s. Later jobs do not.
+- Full table and the per-step profile: `wt-integ/docs/PERF_LOG.md`.
+
+## Clips for you to judge (`clips/`)
+
+| File | What |
+|---|---|
+| `baseline_100.mp4` | FP8, 100 steps: the reference |
+| `nvfp4_100.mp4` | NVFP4 quantised at load, 100 steps |
+| `nvfp4_ckpt_comfyui_100.mp4` | NVFP4 checkpoint, generated from ComfyUI through the service |
+| `nvfp4_ckpt_comfyui_100_comfy_saved.mp4` | the same clip as re-encoded by ComfyUI's Save Video |
+| `steps_50.mp4`, `steps_32.mp4` | FP8 at 50 and 32 steps |
+
+I did not judge visual quality. Measured facts only: every clip is 896x512, 12.5 fps,
+10 s, with audio between -40.7 and -43.5 dB mean (not silent). The NVFP4 experts carry about
+3.5 times the FP8 rounding error (MoE output error on real activations: 7.2 to 12.6 % for
+NVFP4 at load, 6.2 to 10.9 % for the checkpoint, 2.3 to 3.6 % for FP8). Frame PSNR between
+the NVFP4 clips and the baseline is 29.1 and 30.3 dB. Clips are not bit-reproducible on this
+setup even with `--deterministic` (two identical 3-step runs differ by 40.3 dB), so small
+differences between any two runs are expected.
+
+## What did not work, or was found wrong
+
+- **A single 96 GB card cannot hold the model yet.** NVFP4 makes the weights fit (66.9 GiB)
+  but the working memory does not: a one-GPU run with half the experts already peaked at 87
+  to 91 GiB. That is why the result is a two-GPU service, not a native single-GPU ComfyUI
+  model.
+- **The brief had several wrong facts** (experts per GPU 1,536 not 768, about 115k tokens not
+  30k, and others): `notes/SOURCE_AUDIT.md`.
+- **MAGI-2 was not ported into ComfyUI.** The model runs in its own Docker service; ComfyUI
+  only sends jobs. ComfyUI's samplers, schedulers and LoRA nodes do not act on it.
+- **`OMP_NUM_THREADS=32` against 16:** no measurable difference; text encoding varied from 12
+  to 42 s between runs regardless.
+- An independent review (`notes/REVIEW_INTEGRATION.md`) found one serious bug, in the 1080p
+  reload path, and one memory leak on a failed result write; both are fixed on `integration`.
+  Three lesser findings are open: see "Unverified and open".
+
+## Unverified and open
+
+- **1080p through the service.** The refiner stage starts and reports progress, but no 1080p
+  job has completed (the first 1080p decode did not finish inside a 9-minute test, without
+  weights). 1080p with NVFP4 was not run at all. Treat 1080p in the service as untested.
+- **The ComfyUI progress bar and Cancel in a browser.** Both were exercised over ComfyUI's
+  HTTP API (cancel against a mock, progress against the real service), not looked at in the
+  UI.
+- **ComfyUI and the service share the GPUs** and ComfyUI cannot see the service's memory
+  (with NVFP4: about 47 GiB per card after loading, 50 to 54 GiB held between jobs, up to
+  64 GiB while generating). Loading other large
+  models in ComfyUI while a job runs could run a card out of memory.
+- **Open review findings:** a job that fails on rank 1 during decode can take the service
+  down if rank 0's decode then runs longer than 120 s; `scripts/quantize_nvfp4.py` resumes
+  into an existing output directory by file name only (do not point it at `ckpt-nvfp4/` with
+  a different source), and writes its manifest non-atomically; the service has no limit on
+  queue length or request concurrency.
+- **Image-to-video from ComfyUI** with real weights: the service did it from the shell
+  client; the node's image input was only tested against the mock.
+- Step time drifted from 12.1 to 12.8 s during the FP8 baseline; cause not found.
+
+## Not started: the larger speed-up
+
+`notes/DESIGN_NOTE.md` proposes a full NVFP4 copy on each GPU with one guidance branch per
+GPU, which removes all cross-GPU traffic (25 % of the step): an estimated 8.5 to 9 s/step,
+about 15 to 16 minutes per 100-step clip. It is marginal on memory (about 88 to 91 of
+95.6 GiB, estimated) and I have not built it. It needs your go-ahead, and it only makes
+sense if the NVFP4 clips look acceptable to you.
+
+## What I changed outside this directory
+
+- **ComfyUI:** one symlink, `/home/colin/SAMSUNGSSD/comfyui/custom_nodes/comfyui-magi2-api`
+  -> `/home/colin/FASTSTORE/magi2/comfyui-magi2-api`. Nothing else in that checkout, its
+  models or your conda environments was written. Remove it with:
+  ```fish
+  rm /home/colin/SAMSUNGSSD/comfyui/custom_nodes/comfyui-magi2-api
+  ```
+- **Docker:** pulled `sandai/magi-2-preview:latest` (41.5 GB, the digest the fork was tested
+  on).
+- **FASTSTORE:** deleted the four `kimi-k31u-mxfp4-q8_0-*.gguf` shards at your request.
+- **Weights:** `ckpt/` (286 GB) is set read-only (`chmod -R a-w`) as a safeguard while agents
+  were running. Undo, for example before re-running the downloader:
+  ```fish
+  chmod -R u+w /home/colin/FASTSTORE/magi2/ckpt
+  ```
+
+## Where things are
+
+| Path | What |
+|---|---|
+| `wt-integ/` (branch `integration`) | **Use this.** Everything merged: profiler, bench, service, NVFP4, PERF_LOG |
+| `MAGI-2-preview-2gpu/` | the original clone; `main` is untouched at `a57d152`, checked out on `perf/log` |
+| `wt-profile`, `wt-bench`, `wt-service`, `wt-nvfp4`, `wt-runtime`, `wt-nvfp4-run` | the per-feature worktrees the agents used; safe to remove with `git worktree remove` |
+| `ckpt-nvfp4/` | the NVFP4 checkpoint (67 GiB) |
+| `comfyui-magi2-api/` | the node pack (its own git repository) |
+| `notes/` | reports: design note, source audit, NVFP4 measurements, service, node pack, review |
+| `clips/`, `logs/` | clips above; raw logs of every timed run |
+| `cache*/`, `scratch-*/`, `ext/` | compile caches (about 20 GB), agents' scratch (about 13 GB), cloned prior art. Safe to delete once you no longer need the logs |
+| `tools/` | the timing wrapper, approval relay and end-to-end test I used |
+
+All commits are local and carry the placeholder author `colin <colin@BigDog.local>`;
+rewrite it before publishing. The agents were Claude Code (profiler, bench, service, NVFP4,
+research) and Kimi Code (source audit, node pack, independent review). DeepSeek was not
+used: the only model route this session exposed for DeepSeek Harness subagents was
+Anthropic, so the independent review went to Kimi instead.
