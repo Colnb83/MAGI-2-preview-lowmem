@@ -25,6 +25,14 @@ Everything is under `/home/colin/FASTSTORE/magi2/`. Nothing was pushed anywhere.
    and with two prompts in a row in one process (the second 540p clip skips the load and
    compile: 84 s against 144 s for 3 steps).
 
+8. **MAGI-2 is a ComfyUI model type** (added 26 Nov, evening). With the `comfyui-magi2-native`
+   pack loaded, the stock **Load Diffusion Model** node loads
+   `magi2_preview_nvfp4_comfy.safetensors` and `magi2_refiner.safetensors` as normal `MODEL`s;
+   stock SamplerCustomAdvanced, stock samplers and the stock Wan2.2 VAE run them, and ComfyUI
+   loads and unloads them. Proven through `/prompt` at 540p (100 steps, 32 min 47 s) and
+   1080p, two prompts in a row. The preview denoiser matches the pipeline to run-to-run noise;
+   the refiner is bit-identical. Details and the graph: `comfyui-magi2-native/README.md`.
+
 ## Use it (fish)
 
 ### One GPU
@@ -38,16 +46,23 @@ env MAGI2_GPU=1 scripts/serve_local_1gpu.sh --resolution 540p
 
 100 steps take 37 min at 540p (22 s/step) and 47 min at 1080p; two cards take 23 and 37.
 
-Native ComfyUI (category **MAGI-2**: Load (native, 1 GPU) -> Generate (native) -> core
-Create Video -> Save Video; API-format example in
-`comfyui-magi2-native/workflows/magi2_native_api.json`). The pack is **not yet linked into
-your ComfyUI**; to install it (one symlink) and start ComfyUI with the weights' locations:
+Native ComfyUI: the pack is linked into your ComfyUI (one symlink under `custom_nodes/`).
+Start ComfyUI with the weights' locations and the model-paths file (it lives outside your
+checkout and only tells ComfyUI where the MAGI-2 files already are):
 
 ```fish
-ln -s /home/colin/FASTSTORE/magi2/comfyui-magi2-native /home/colin/SAMSUNGSSD/comfyui/custom_nodes/comfyui-magi2-native
 cd /home/colin/SAMSUNGSSD/comfyui
-env MAGI2_CKPT_ROOT=/home/colin/FASTSTORE/magi2/ckpt MAGI2_NVFP4_CKPT=/home/colin/FASTSTORE/magi2/ckpt-nvfp4 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True /home/colin/anaconda3/bin/python main.py
+env MAGI2_CKPT_ROOT=/home/colin/FASTSTORE/magi2/ckpt MAGI2_NVFP4_CKPT=/home/colin/FASTSTORE/magi2/ckpt-nvfp4 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True /home/colin/anaconda3/bin/python main.py --extra-model-paths-config /home/colin/FASTSTORE/magi2/comfy-models/extra_model_paths.yaml
 ```
+
+Two ways to use it, both in `comfyui-magi2-native/workflows/` (API format):
+
+- **Model workflow** (`magi2_model_api.json`, `magi2_model_1080p_api.json`): stock Load
+  Diffusion Model + SamplerCustomAdvanced + VAE Decode, with the MAGI-2 nodes for the empty
+  latent, text encode, guider (video/audio CFG and `cfg_rescale`), sigmas, sampler and audio
+  decode.
+- **Pipeline node** (`magi2_native_api.json`): Load (native, 1 GPU) -> Generate (native) ->
+  Create Video -> Save Video.
 
 Pick the card with ComfyUI's own `--cuda-device 0` (or 1). The loader node's two path
 inputs can stay empty when those variables are set. It uses about 82 to 88 GiB of the
@@ -171,7 +186,19 @@ differences between any two runs are expected.
   `clips/onegpu_1080p_100.mp4`. Not tested through `serve_local_1gpu.sh`.
 - **Native ComfyUI pack:** tested only over the HTTP API in an isolated instance, not in
   your real ComfyUI with your other custom nodes loaded, and not in a browser. Image input
-  is untested. torch reserves about 5 GiB more natively than in the Docker image (87.5
+  is untested, and image-to-video is not implemented in the model workflow (the pipeline
+  node has it). The pack is self-contained (the fork's inference code is vendored) and has
+  a licence and requirements file, but nothing has been pushed anywhere.
+- **`cfg_rescale` 0.7:** in your viewing of the coffee-shop clips it gave more realistic
+  background motion, and in one clip the subject stopped lip-syncing; not established whether
+  that is the setting or the seed. Default stays 0. Clips: `clips/coffee_seed4[34]_*.mp4`.
+- **Saturation** is closed: it was the style of the earlier prompts, not a fault.
+- **Adapter training** was started and parked: `notes/TRAINING_STATUS.md`,
+  `notes/FINETUNE_SCOPE.md`, branch `feat/train` (not merged).
+- **`friend-kit/`** is a standalone script that rebuilds the two ComfyUI model files from the
+  original release and uploads them to `colinb83/MAGI-2-preview-NVFP4`. Tested locally with
+  upload disabled (6 min 19 s, 1.42 GiB of GPU memory). It contains a write key in plain
+  text: revoke the key once the upload is done. torch reserves about 5 GiB more natively than in the Docker image (87.5
   against 82.6 GiB), leaving about 4.7 GiB spare on GPU 1 beside the desktop.
 - **The clips from one card are not compared with the two-card ones for quality**; that is
   for you (`clips/onegpu_540p_100.mp4` against `clips/nvfp4_100.mp4`, same prompt and seed).
@@ -201,8 +228,12 @@ sense if the NVFP4 clips look acceptable to you.
 
 ## What I changed outside this directory
 
-- **ComfyUI:** one symlink, `/home/colin/SAMSUNGSSD/comfyui/custom_nodes/comfyui-magi2-api`
-  -> `/home/colin/FASTSTORE/magi2/comfyui-magi2-api`. Nothing else in that checkout, its
+- **`comfy-models/`** (new): `diffusion_models/magi2_preview_nvfp4_comfy.safetensors` (66.9 GiB),
+  `diffusion_models/magi2_refiner.safetensors` (12.6 GiB), `other/` (an earlier 67 GiB merge in
+  the bank layout that nothing uses; safe to delete), and `extra_model_paths.yaml`.
+- **ComfyUI:** two symlinks under `/home/colin/SAMSUNGSSD/comfyui/custom_nodes/`:
+  `comfyui-magi2-api` and `comfyui-magi2-native`, each to the directory of that name in
+  `/home/colin/FASTSTORE/magi2/` (remove the second the same way as the first, below). Nothing else in that checkout, its
   models or your conda environments was written. Remove it with:
   ```fish
   rm /home/colin/SAMSUNGSSD/comfyui/custom_nodes/comfyui-magi2-api
