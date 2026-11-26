@@ -15,7 +15,46 @@ Everything is under `/home/colin/FASTSTORE/magi2/`. Nothing was pushed anywhere.
 5. Proven end to end with real weights: ComfyUI `/prompt` -> node -> service -> a 100-step
    540p clip from the NVFP4 checkpoint, in 23 min 53 s.
 
+6. **One GPU is enough now** (added later on 26 Nov). `scripts/run_local_1gpu.sh` runs
+   540p and 1080p on a single 96 GB card, including GPU 1 beside the desktop;
+   `scripts/serve_local_1gpu.sh` is the same HTTP service on one card. Requirements and
+   the switches behind it: `wt-integ/docs/SINGLE_GPU.md`.
+7. **MAGI-2 runs natively inside ComfyUI**: node pack `comfyui-magi2-native/` runs the
+   fork's pipeline in ComfyUI's own process on one GPU, no Docker and no service. Proven
+   through ComfyUI's `/prompt` API in an isolated instance at 540p (100 steps) and 1080p,
+   and with two prompts in a row in one process (the second 540p clip skips the load and
+   compile: 84 s against 144 s for 3 steps).
+
 ## Use it (fish)
+
+### One GPU
+
+```fish
+cd /home/colin/FASTSTORE/magi2/wt-integ
+env MAGI2_GPU=1 scripts/run_local_1gpu.sh --resolution 540p --seed 42 --prompt-file prompts/fox_structured.json
+env MAGI2_GPU=0 scripts/run_local_1gpu.sh --resolution 1080p --seed 42 --prompt-file prompts/fox_structured.json
+env MAGI2_GPU=1 scripts/serve_local_1gpu.sh --resolution 540p
+```
+
+100 steps take 37 min at 540p (22 s/step) and 47 min at 1080p; two cards take 23 and 37.
+
+Native ComfyUI (category **MAGI-2**: Load (native, 1 GPU) -> Generate (native) -> core
+Create Video -> Save Video; API-format example in
+`comfyui-magi2-native/workflows/magi2_native_api.json`). The pack is **not yet linked into
+your ComfyUI**; to install it (one symlink) and start ComfyUI with the weights' locations:
+
+```fish
+ln -s /home/colin/FASTSTORE/magi2/comfyui-magi2-native /home/colin/SAMSUNGSSD/comfyui/custom_nodes/comfyui-magi2-native
+cd /home/colin/SAMSUNGSSD/comfyui
+env MAGI2_CKPT_ROOT=/home/colin/FASTSTORE/magi2/ckpt MAGI2_NVFP4_CKPT=/home/colin/FASTSTORE/magi2/ckpt-nvfp4 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True /home/colin/anaconda3/bin/python main.py
+```
+
+Pick the card with ComfyUI's own `--cuda-device 0` (or 1). The loader node's two path
+inputs can stay empty when those variables are set. It uses about 82 to 88 GiB of the
+card while loaded; run **MAGI-2 Unload (native)** before other large models.
+
+### Two GPUs (service)
+
 
 Start the service (foreground; Ctrl-C stops it cleanly):
 
@@ -85,6 +124,9 @@ env MAGI2_MOE_QUANT=nvfp4 scripts/run_local_2gpu.sh --resolution 540p --seed 42 
 | `nvfp4_ckpt_comfyui_100.mp4` | NVFP4 checkpoint, generated from ComfyUI through the service |
 | `nvfp4_ckpt_comfyui_100_comfy_saved.mp4` | the same clip as re-encoded by ComfyUI's Save Video |
 | `steps_50.mp4`, `steps_32.mp4` | FP8 at 50 and 32 steps |
+| `onegpu_540p_100.mp4`, `onegpu_1080p_100.mp4` | one GPU, `run_local_1gpu.sh`, fox prompt, 100 steps |
+| `native_comfyui_540p_100.mp4` | native ComfyUI node pack, fox prompt, 100 steps (as encoded by Save Video) |
+| `coffee_nvfp4.mp4`, `coffee_nvfp4_lowcfg.mp4`, `coffee_fp8.mp4` | the coffee-shop prompt: NVFP4 default guidance, NVFP4 with guidance 3.0 / 4.5, FP8. For the saturation and audio-artifact question |
 | `orangutan_rollercoaster.mp4`, `orangutan_rollercoaster_1080p.mp4` | your sample prompt at 540p and 1080p, NVFP4 checkpoint, two GPUs |
 
 I did not judge visual quality. Measured facts only: every clip is 896x512, 12.5 fps,
@@ -97,7 +139,8 @@ differences between any two runs are expected.
 
 ## What did not work, or was found wrong
 
-- **A single 96 GB card holds the model only just, and slowly.** Tested on 26 Nov with the
+- **Superseded, see item 6 above: one card now has 8 GiB or more spare.** The first test
+  was: a single 96 GB card holds the model only just, and slowly. Tested on 26 Nov with the
   real NVFP4 checkpoint in one process on GPU 0 at 540p (branch `exp/1gpu-nvfp4`, worktree
   `wt-1gpu`, `tools/run_1gpu.sh`): with the compiler on it ran out of memory on the second
   step; with `MAGI_COMPILE_COMPILE_MODE=NONE` (eager) it completed, at 21.4 to 22.3 s/step
@@ -106,8 +149,9 @@ differences between any two runs are expected.
   here that one card "cannot hold the model" was a projection and was wrong for eager mode.
 - **The brief had several wrong facts** (experts per GPU 1,536 not 768, about 115k tokens not
   30k, and others): `notes/SOURCE_AUDIT.md`.
-- **MAGI-2 was not ported into ComfyUI.** The model runs in its own Docker service; ComfyUI
-  only sends jobs. ComfyUI's samplers, schedulers and LoRA nodes do not act on it.
+- **MAGI-2 is not a ComfyUI model type.** Both node packs run the fork's own pipeline (the
+  service pack in Docker, the native pack inside ComfyUI's process), so ComfyUI's samplers,
+  schedulers, LoRA nodes and memory management do not act on it.
 - **`OMP_NUM_THREADS=32` against 16:** no measurable difference; text encoding varied from 12
   to 42 s between runs regardless.
 - An independent review (`notes/REVIEW_INTEGRATION.md`) found one serious bug, in the 1080p
@@ -122,8 +166,15 @@ differences between any two runs are expected.
   the service, no 1080p job has completed (the first 1080p decode did not finish inside a
   9-minute test without weights; the real decode took 6 minutes). Treat 1080p in the service
   as untested.
-- **1080p on a single card does not fit.** The refiner's attention runs out of memory on its
-  first forward even with only the refiner on the card. It would need chunked attention.
+- **1080p on a single card now works** with the memory-bounded refiner forward
+  (`MAGI2_REFINER_LOWMEM=1`, on by default in the 1-GPU launchers): 47 min 5 s, clip
+  `clips/onegpu_1080p_100.mp4`. Not tested through `serve_local_1gpu.sh`.
+- **Native ComfyUI pack:** tested only over the HTTP API in an isolated instance, not in
+  your real ComfyUI with your other custom nodes loaded, and not in a browser. Image input
+  is untested. torch reserves about 5 GiB more natively than in the Docker image (87.5
+  against 82.6 GiB), leaving about 4.7 GiB spare on GPU 1 beside the desktop.
+- **The clips from one card are not compared with the two-card ones for quality**; that is
+  for you (`clips/onegpu_540p_100.mp4` against `clips/nvfp4_100.mp4`, same prompt and seed).
 - **The ComfyUI progress bar and Cancel in a browser.** Both were exercised over ComfyUI's
   HTTP API (cancel against a mock, progress against the real service), not looked at in the
   UI.
@@ -173,7 +224,9 @@ sense if the NVFP4 clips look acceptable to you.
 | `MAGI-2-preview-2gpu/` | the original clone; `main` is untouched at `a57d152`, checked out on `perf/log` |
 | `wt-profile`, `wt-bench`, `wt-service`, `wt-nvfp4`, `wt-runtime`, `wt-nvfp4-run` | the per-feature worktrees the agents used; safe to remove with `git worktree remove` |
 | `ckpt-nvfp4/` | the NVFP4 checkpoint (67 GiB) |
-| `comfyui-magi2-api/` | the node pack (its own git repository) |
+| `comfyui-magi2-api/` | the service node pack (its own git repository) |
+| `comfyui-magi2-native/` | the native node pack (its own git repository); `magi2_fork` in it is a symlink to `wt-integ` |
+| `wt-1gpu-preview`, `wt-1gpu-refiner`, `wt-native`, `wt-1gpu` | worktrees of the single-GPU and native work, all merged into `integration` |
 | `notes/` | reports: design note, source audit, NVFP4 measurements, service, node pack, review |
 | `clips/`, `logs/` | clips above; raw logs of every timed run |
 | `cache*/`, `scratch-*/`, `ext/` | compile caches (about 20 GB), agents' scratch (about 13 GB), cloned prior art. Safe to delete once you no longer need the logs |
