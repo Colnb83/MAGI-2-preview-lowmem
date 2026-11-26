@@ -61,6 +61,7 @@ from inference.flash_mh_moe import (
 from inference.flash_mh_moe.nvfp4 import (
     nvfp4_dequant_experts,
     nvfp4_quantize_experts,
+    device_layout_from_file as nvfp4_device_layout_from_file,
     pack_device_layout as nvfp4_pack_device_layout,
 )
 from torch.library import triton_op, wrap_triton
@@ -2676,6 +2677,12 @@ class CoreMultiHeadMoE(nn.Module):
                     ),
                     persistent=False,
                 )
+        # Debug: MAGI2_MOE_DUMP_DIR=<dir> saves this layer's MoE inputs and
+        # routing (rank 0 only) at forward call MAGI2_MOE_DUMP_CALL (default 1,
+        # i.e. the second denoising step) for the MoE modules listed in
+        # MAGI2_MOE_DUMP_KEYS (creation order, default "0,1,8,17,26,34,35").
+        self._dump_dir = os.environ.get("MAGI2_MOE_DUMP_DIR") or None
+        self._dump_calls = 0
         self.router = nn.Module()
         self.router.register_buffer(
             "expert_bias",
@@ -2815,12 +2822,72 @@ class CoreMultiHeadMoE(nn.Module):
             raise ValueError(
                 f"{name}: expected [{n_exp}, {d_in}, {2 * half_out}], got {tuple(value.shape)}"
             )
+        rule = (os.environ.get("MAGI2_NVFP4_BLOCK_SCALE") or "amax").strip().lower()
         for e0 in range(0, n_exp, 128):
-            codes, bcode, s = nvfp4_quantize_experts(value[e0 : e0 + 128].to(param.device))
+            codes, bcode, s = nvfp4_quantize_experts(
+                value[e0 : e0 + 128].to(param.device), block_scale=rule
+            )
             packed, bcode_t = nvfp4_pack_device_layout(codes, bcode)
             param[e0 : e0 + 128].copy_(packed)
             bscale[e0 : e0 + 128].copy_(bcode_t)
             scale[e0 : e0 + 128].copy_(s)
+
+    @torch.no_grad()
+    def load_expert_nvfp4_(
+        self,
+        name: str,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        weight_scale_2: torch.Tensor,
+    ) -> None:
+        """Copy pre-quantized NVFP4 experts in (no re-quantization).
+
+        Arguments are this rank's rows of a ComfyUI ``MoEExperts`` bank as
+        written by scripts/quantize_nvfp4.py: ``weight`` uint8 ``[E, out, in/2]``,
+        ``weight_scale`` E4M3 ``[E, out, in/16]`` in tiled order,
+        ``weight_scale_2`` fp32 ``[E]``.
+        """
+        if not self.nvfp4_experts:
+            raise RuntimeError("load_expert_nvfp4_ needs MAGI2_MOE_QUANT=nvfp4")
+        param = getattr(self, name)
+        bscale = getattr(self, f"{name}_bscale")
+        n_exp, d_in, half_out = param.shape
+        if tuple(weight.shape) != (n_exp, 2 * half_out, d_in // 2):
+            raise ValueError(
+                f"{name}: expected NVFP4 codes [{n_exp}, {2 * half_out}, {d_in // 2}], got {tuple(weight.shape)}"
+            )
+        for e0 in range(0, n_exp, 256):
+            packed, bcode_t = nvfp4_device_layout_from_file(
+                weight[e0 : e0 + 256].to(param.device),
+                weight_scale[e0 : e0 + 256].to(param.device),
+            )
+            param[e0 : e0 + 256].copy_(packed)
+            bscale[e0 : e0 + 256].copy_(bcode_t)
+        getattr(self, f"{name}_scale").copy_(weight_scale_2.to(torch.float32).reshape(n_exp))
+
+    def _maybe_dump_inputs(
+        self, x_heads: torch.Tensor, topk_probs: torch.Tensor, topk_indices: torch.Tensor
+    ) -> None:
+        call = self._dump_calls
+        self._dump_calls += 1
+        if psm.get_global_rank() != 0 or call != int(os.environ.get("MAGI2_MOE_DUMP_CALL", "1")):
+            return
+        keys = os.environ.get("MAGI2_MOE_DUMP_KEYS", "0,1,8,17,26,34,35").split(",")
+        if str(self._moe_key) not in keys:
+            return
+        os.makedirs(self._dump_dir, exist_ok=True)
+        torch.save(
+            {
+                "moe_key": self._moe_key,
+                "call": call,
+                "ep_rank": psm.get_local_rank("ep"),
+                "ep_size": self.ep_size,
+                "x_heads": x_heads.detach().cpu(),
+                "topk_probs": topk_probs.detach().cpu(),
+                "topk_indices": topk_indices.detach().cpu(),
+            },
+            os.path.join(self._dump_dir, f"moe_key{self._moe_key:02d}_call{call}.pt"),
+        )
 
     def _forward_impl(self, x: torch.Tensor) -> torch.Tensor:
         x_heads = x.view(-1, self.num_heads, self.d_head)
@@ -2840,6 +2907,8 @@ class CoreMultiHeadMoE(nn.Module):
 
         if self.has_real_moe_heads:
             topk_probs, topk_indices = self._route(x_heads)
+            if self._dump_dir is not None:
+                self._maybe_dump_inputs(x_heads, topk_probs, topk_indices)
             out = self._flash_forward(x_heads, topk_probs, topk_indices)
         else:
             out = torch.zeros_like(x_heads)

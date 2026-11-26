@@ -105,6 +105,38 @@ def _read_ep_slice(handle: Any, key: str, target: torch.Tensor | None) -> torch.
     return torch.cat([chunk, padding], dim=0)
 
 
+def _read_ep_rows(handle: Any, key: str, shard_rows: int) -> torch.Tensor:
+    """Rows of ``key`` owned by this expert-parallel rank, zero-padded past the real experts."""
+    ep_size = psm.get_world_size("ep")
+    view = handle.get_slice(key)
+    real_rows = view.get_shape()[0]
+    if ep_size <= 1 or shard_rows == real_rows:
+        return handle.get_tensor(key)
+    start = psm.get_local_rank("ep") * shard_rows
+    chunk = view[min(start, real_rows) : min(start + shard_rows, real_rows)]
+    if chunk.shape[0] == shard_rows:
+        return chunk
+    padding = torch.zeros((shard_rows - chunk.shape[0], *chunk.shape[1:]), dtype=chunk.dtype)
+    return torch.cat([chunk, padding], dim=0)
+
+
+def resolve_nvfp4_checkpoint_dir() -> str | None:
+    """Directory of a pre-quantized NVFP4 preview checkpoint, if one is configured.
+
+    ``MAGI2_NVFP4_CKPT`` may name the checkpoint root (holding ``preview/``) or
+    the preview directory itself. Only used with ``MAGI2_MOE_QUANT=nvfp4``.
+    """
+    if (os.environ.get("MAGI2_MOE_QUANT") or "").strip().lower() != "nvfp4":
+        return None
+    root = (os.environ.get("MAGI2_NVFP4_CKPT") or "").strip()
+    if not root:
+        return None
+    for candidate in (os.path.join(root, "preview"), root):
+        if os.path.exists(os.path.join(candidate, _INDEX_NAME)):
+            return candidate
+    raise FileNotFoundError(f"MAGI2_NVFP4_CKPT={root}: no {_INDEX_NAME} in it or in its preview/ subdirectory")
+
+
 def _load_by_shard(
     weight_map: Mapping[str, str],
     reader,
@@ -209,12 +241,24 @@ def stream_load_magi2_model_(
     checkpoint_dir = engine_config.load
     if not checkpoint_dir:
         raise ValueError("engine_config.load must point at a safetensors checkpoint directory")
+    nvfp4_dir = resolve_nvfp4_checkpoint_dir()
+    if nvfp4_dir is not None:
+        checkpoint_dir = nvfp4_dir
+        print_rank_0(f"[magi2] Pre-quantized NVFP4 checkpoint: {nvfp4_dir} (experts are not re-quantized)")
     print_rank_0(f"[magi2] Streaming preview weights from {checkpoint_dir} to GPU")
 
     targets = model.state_dict()
     if only_suffixes is not None:
         targets = {k: v for k, v in targets.items() if k.endswith(only_suffixes)}
-    weight_map = {k: p for k, p in read_safetensors_weight_map(checkpoint_dir).items() if k in targets}
+    file_map = read_safetensors_weight_map(checkpoint_dir)
+    # A pre-quantized checkpoint stores expert tensor K as the ComfyUI bank
+    # K.weight / K.weight_scale / K.weight_scale_2 (+ K.comfy_quant); they are
+    # read together when K comes up.
+    nvfp4_keys = {
+        k for k in targets if k.endswith(_EXPERT_WEIGHT_SUFFIXES) and k not in file_map and f"{k}.weight" in file_map
+    }
+    weight_map = {k: p for k, p in file_map.items() if k in targets}
+    weight_map.update({k: file_map[f"{k}.weight"] for k in nvfp4_keys})
     missing = sorted(set(targets) - set(weight_map))
     if missing:
         raise KeyError(f"{len(missing)} model tensors missing from checkpoint, e.g. {missing[:5]}")
@@ -233,9 +277,22 @@ def stream_load_magi2_model_(
             for key in keys:
                 if use_ema_bias and key.endswith("moe_mlp.router.expert_bias"):
                     continue  # filled from expert_bias_ema below
-                value = _read_ep_slice(handle, key, targets[key]).to(device, non_blocking=True)
                 mod_name, _, attr = key.rpartition(".")
                 module = modules.get(mod_name)
+                if key in nvfp4_keys:
+                    rows = targets[key].shape[0]
+                    parts = []
+                    for suffix in (".weight", ".weight_scale", ".weight_scale_2"):
+                        part_path = file_map[key + suffix]
+                        if part_path == path:
+                            parts.append(_read_ep_rows(handle, key + suffix, rows))
+                        else:
+                            with safe_open(part_path, framework="pt") as other:
+                                parts.append(_read_ep_rows(other, key + suffix, rows))
+                    module.load_expert_nvfp4_(attr, *parts)
+                    del parts
+                    continue
+                value = _read_ep_slice(handle, key, targets[key]).to(device, non_blocking=True)
                 if isinstance(module, CoreMultiHeadMoE) and attr in ("W_gate", "W_up", "W_down"):
                     module.load_expert_weight_(attr, value)
                 else:
