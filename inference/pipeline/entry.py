@@ -146,12 +146,10 @@ def _enable_deterministic(seed: int):
     print_rank_0(f"[magi2] deterministic mode enabled, seed={seed}")
 
 
-def main():
-    args = parse_args()
-    preset = RESOLUTION_PRESETS[args.resolution]
-
-    config = load_config(args.config or preset["config"])
-    config.engine_config.seed = args.seed
+def build_config(config_path: str, seed: int) -> Magi2Config:
+    """Load a config file and apply the seed and the MAGI2_* quality env overrides."""
+    config = load_config(config_path)
+    config.engine_config.seed = seed
     # Local quality-testing overrides (the JSON config otherwise wins over the
     # VG/AG defaults in magi2_config.py).
     ev = config.evaluation_config
@@ -165,6 +163,26 @@ def main():
         f"[magi2] guidance video={ev.video_txt_guidance_scale} audio={ev.audio_txt_guidance_scale} "
         f"turbo_vae={ev.use_turbo_vae}"
     )
+    return config
+
+
+def run_sample(pipeline, prompt: str, image_path, seed: int, save_path_prefix: str, **run_kwargs):
+    """Seed this rank and generate one clip; ``run_kwargs`` go to ``run_offline``."""
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    return pipeline.run_offline(
+        prompt=prompt,
+        image_path=image_path,
+        save_path_prefix=save_path_prefix,
+        **run_kwargs,
+    )
+
+
+def main():
+    args = parse_args()
+    preset = RESOLUTION_PRESETS[args.resolution]
+
+    config = build_config(args.config or preset["config"], args.seed)
     if os.environ.get("MAGI2_DETERMINISTIC", "0") == "1" or getattr(args, "deterministic", False):
         _enable_deterministic(config.engine_config.seed)
 
@@ -183,12 +201,11 @@ def main():
 
     for idx, sample in enumerate(samples):
         print_rank_0(f"[magi2] sample {idx+1}/{len(samples)}")
-        seed = args.seed + idx
-        torch.manual_seed(seed)
-        torch.cuda.manual_seed_all(seed)
-        pipeline.run_offline(
+        run_sample(
+            pipeline,
             prompt=sample["prompt"],
             image_path=sample["image_path"],
+            seed=args.seed + idx,
             save_path_prefix=f"{args.output}/sample_{idx:03d}",
             seconds=args.seconds,
             preview_width=pw,
