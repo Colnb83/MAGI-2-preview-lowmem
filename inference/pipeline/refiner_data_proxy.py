@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 import torch
 from einops import rearrange
 from torch.nn import functional as F
-from unfoldNd import UnfoldNd
+from inference.utils.unfold_compat import UnfoldNd
 
 from inference.common.magi2_config import Magi2RefinerDataProxyConfig
 from inference.model.magi2_refiner import calc_local_attn_ffa_handler
