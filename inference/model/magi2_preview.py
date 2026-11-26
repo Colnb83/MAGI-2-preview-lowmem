@@ -61,6 +61,7 @@ from inference.flash_mh_moe import (
 from inference.flash_mh_moe.nvfp4 import (
     nvfp4_dequant_experts,
     nvfp4_quantize_experts,
+    device_layout_from_file as nvfp4_device_layout_from_file,
     pack_device_layout as nvfp4_pack_device_layout,
 )
 from torch.library import triton_op, wrap_triton
@@ -2821,12 +2822,48 @@ class CoreMultiHeadMoE(nn.Module):
             raise ValueError(
                 f"{name}: expected [{n_exp}, {d_in}, {2 * half_out}], got {tuple(value.shape)}"
             )
+        rule = (os.environ.get("MAGI2_NVFP4_BLOCK_SCALE") or "amax").strip().lower()
         for e0 in range(0, n_exp, 128):
-            codes, bcode, s = nvfp4_quantize_experts(value[e0 : e0 + 128].to(param.device))
+            codes, bcode, s = nvfp4_quantize_experts(
+                value[e0 : e0 + 128].to(param.device), block_scale=rule
+            )
             packed, bcode_t = nvfp4_pack_device_layout(codes, bcode)
             param[e0 : e0 + 128].copy_(packed)
             bscale[e0 : e0 + 128].copy_(bcode_t)
             scale[e0 : e0 + 128].copy_(s)
+
+    @torch.no_grad()
+    def load_expert_nvfp4_(
+        self,
+        name: str,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        weight_scale_2: torch.Tensor,
+    ) -> None:
+        """Copy pre-quantized NVFP4 experts in (no re-quantization).
+
+        Arguments are this rank's rows of a ComfyUI ``MoEExperts`` bank as
+        written by scripts/quantize_nvfp4.py: ``weight`` uint8 ``[E, out, in/2]``,
+        ``weight_scale`` E4M3 ``[E, out, in/16]`` in tiled order,
+        ``weight_scale_2`` fp32 ``[E]``.
+        """
+        if not self.nvfp4_experts:
+            raise RuntimeError("load_expert_nvfp4_ needs MAGI2_MOE_QUANT=nvfp4")
+        param = getattr(self, name)
+        bscale = getattr(self, f"{name}_bscale")
+        n_exp, d_in, half_out = param.shape
+        if tuple(weight.shape) != (n_exp, 2 * half_out, d_in // 2):
+            raise ValueError(
+                f"{name}: expected NVFP4 codes [{n_exp}, {2 * half_out}, {d_in // 2}], got {tuple(weight.shape)}"
+            )
+        for e0 in range(0, n_exp, 256):
+            packed, bcode_t = nvfp4_device_layout_from_file(
+                weight[e0 : e0 + 256].to(param.device),
+                weight_scale[e0 : e0 + 256].to(param.device),
+            )
+            param[e0 : e0 + 256].copy_(packed)
+            bscale[e0 : e0 + 256].copy_(bcode_t)
+        getattr(self, f"{name}_scale").copy_(weight_scale_2.to(torch.float32).reshape(n_exp))
 
     def _maybe_dump_inputs(
         self, x_heads: torch.Tensor, topk_probs: torch.Tensor, topk_indices: torch.Tensor

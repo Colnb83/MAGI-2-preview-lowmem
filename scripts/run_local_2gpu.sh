@@ -44,6 +44,15 @@ esac
 [[ " ${ARGS[*]-} " == *" --prompt"* || " ${ARGS[*]-} " == *" --samples"* ]] \
   || ARGS+=(--prompt "A red fox trots through fresh snow at dawn, breath steaming, soft crunching footsteps.")
 
+# Pre-quantized NVFP4 preview checkpoint (scripts/quantize_nvfp4.py): used with
+# MAGI2_MOE_QUANT=nvfp4 when complete; MAGI2_NVFP4_CKPT_HOST=none forces quantize-at-load.
+NVFP4_CKPT="${MAGI2_NVFP4_CKPT_HOST:-$(dirname "$REPO")/ckpt-nvfp4}"
+NVFP4_MOUNT=()
+if [[ "${MAGI2_MOE_QUANT:-}" == nvfp4 && "$NVFP4_CKPT" != none && -f "$NVFP4_CKPT/preview/nvfp4_manifest.json" ]]; then
+  NVFP4_MOUNT=(-v "$NVFP4_CKPT":/ckpt-nvfp4:ro -e MAGI2_NVFP4_CKPT=/ckpt-nvfp4)
+  echo "[run_local_2gpu] NVFP4 checkpoint -> $NVFP4_CKPT" >&2
+fi
+
 mkdir -p "$REPO/$OUTPUT"
 echo "[run_local_2gpu] output -> $REPO/$OUTPUT" >&2
 exec docker run --rm --gpus all --ipc=host --ulimit memlock=-1 --ulimit stack=67108864 \
@@ -55,6 +64,7 @@ exec docker run --rm --gpus all --ipc=host --ulimit memlock=-1 --ulimit stack=67
   -e HOME=/tmp/home -e MAGI2_CKPT_ROOT=/ckpt -e PYTHONPATH=/workspace/magi2 \
   -e MAGI2_MOE_FP8="${MAGI2_MOE_FP8:-1}" \
   -e MAGI2_MOE_QUANT="${MAGI2_MOE_QUANT:-}" \
+  -e MAGI2_NVFP4_BLOCK_SCALE="${MAGI2_NVFP4_BLOCK_SCALE:-}" "${NVFP4_MOUNT[@]}" \
   -e MAGI2_MOE_DUMP_DIR="${MAGI2_MOE_DUMP_DIR:-}" -e MAGI2_MOE_DUMP_CALL="${MAGI2_MOE_DUMP_CALL:-1}" \
   -e MAGI2_MOE_DUMP_KEYS="${MAGI2_MOE_DUMP_KEYS:-0,1,8,17,26,34,35}" \
   -e MAGI2_PREVIEW_OFFLOAD_MODE="${MAGI2_PREVIEW_OFFLOAD_MODE:-gpu}" \
