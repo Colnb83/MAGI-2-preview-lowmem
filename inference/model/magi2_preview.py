@@ -40,10 +40,68 @@ try:  # FA3 kernels exist only for Hopper (sm_90); FA2 is the fallback elsewhere
     )
 except ImportError:  # pragma: no cover - depends on the installed wheels
     flash_attn_3_cuda = None
-from magi_attn_extensions.fa2_interface_with_sink import (
-    fa2_func_with_sink,
-    fa2_varlen_func_with_sink,
-)
+def _use_sdpa_attention() -> bool:
+    """MAGI2_ATTN_BACKEND=sdpa: PyTorch's built-in flash kernel, no flash_attn /
+    magi_attention packages needed (see _sdpa_varlen_with_sink)."""
+    return os.environ.get("MAGI2_ATTN_BACKEND", "").strip().lower() == "sdpa"
+
+
+if _use_sdpa_attention():
+    try:
+        from magi_attn_extensions.fa2_interface_with_sink import (
+            fa2_func_with_sink,
+            fa2_varlen_func_with_sink,
+        )
+    except ImportError:
+        fa2_func_with_sink = fa2_varlen_func_with_sink = None
+else:
+    from magi_attn_extensions.fa2_interface_with_sink import (
+        fa2_func_with_sink,
+        fa2_varlen_func_with_sink,
+    )
+
+
+def _sdpa_varlen_with_sink(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: Optional[torch.Tensor],
+    cu_seqlens_k: Optional[torch.Tensor],
+    sink: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """Attention with "sh" sinks on PyTorch's built-in FlashAttention kernel.
+
+    Same maths as fa2_varlen_func_with_sink: the kernel returns the row
+    log-sum-exp, and the sink (a per-head logit with a zero value) rescales
+    the output by exp(lse - logaddexp(lse, lse_sink)) = sigmoid(lse - lse_sink).
+    q, k, v: [total_tokens, heads, head_dim]; sink: [num_sink, heads] or None.
+    Sequences are run one at a time (the aten op has no varlen interface).
+    """
+    num_heads, head_dim = q.shape[1], q.shape[2]
+    scale = head_dim**-0.5
+    if cu_seqlens_q is None:
+        bounds_q = bounds_k = [0, q.shape[0]]
+    else:
+        bounds_q, bounds_k = cu_seqlens_q.tolist(), cu_seqlens_k.tolist()
+    lse_sink = (
+        torch.logsumexp(sink.float(), dim=0).view(num_heads, 1)
+        if sink is not None
+        else None
+    )
+    out = torch.empty_like(q)
+    for i in range(len(bounds_q) - 1):
+        q_i = q[bounds_q[i] : bounds_q[i + 1]].transpose(0, 1).unsqueeze(0)
+        k_i = k[bounds_k[i] : bounds_k[i + 1]].transpose(0, 1).unsqueeze(0)
+        v_i = v[bounds_k[i] : bounds_k[i + 1]].transpose(0, 1).unsqueeze(0)
+        result = torch.ops.aten._scaled_dot_product_flash_attention(
+            q_i, k_i, v_i, 0.0, False, False, scale=scale
+        )
+        o, lse = result[0][0], result[1][0]  # [heads, len, dim], [heads, len]
+        if lse_sink is not None:
+            w = torch.sigmoid(lse.float() - lse_sink).unsqueeze(-1)
+            o = (o.float() * w).to(q.dtype)
+        out[bounds_q[i] : bounds_q[i + 1]] = o.transpose(0, 1)
+    return out
 
 
 def _use_fa2_attention() -> bool:
@@ -2208,7 +2266,11 @@ def _flash_attn_with_sink_impl(
         )
         q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
 
-    if _use_fa2_attention():
+    if _use_sdpa_attention():
+        if attn_softcap > 0:
+            raise NotImplementedError("MAGI2_ATTN_BACKEND=sdpa does not support attn_softcap")
+        out = _sdpa_varlen_with_sink(q, k, v, cu_seqlens_q, cu_seqlens_k, attn_sinks)
+    elif _use_fa2_attention():
         # FA2 treats softcap <= 0 as disabled; config uses -1.0 for "off".
         fa2_softcap = attn_softcap if attn_softcap > 0 else 0.0
         if cu_seqlens_q is not None:
