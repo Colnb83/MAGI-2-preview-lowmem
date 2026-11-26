@@ -12,7 +12,9 @@
 # (container name, default magi2-svc-serve), MAGI2_SERVE_STOP_TIMEOUT (seconds
 # allowed for a clean stop before the container is signalled, default 60), MAGI2_SERVE_KEEP (finished jobs kept,
 # default 20), MAGI2_SERVE_DESYNC_GRACE_S (default 120), MAGI2_SERVE_QUANT (label
-# reported by /health; default fp8 when MAGI2_MOE_FP8=1, else bf16).
+# reported by /health; default nvfp4 when MAGI2_MOE_QUANT=nvfp4, else fp8 when
+# MAGI2_MOE_FP8=1, else bf16). MAGI2_MOE_QUANT=nvfp4 selects NVFP4 expert storage,
+# loaded from ../ckpt-nvfp4 when that checkpoint exists.
 # Job files (mp4, raw frames) live in $MAGI2_CACHE_HOST/serve while the service runs.
 # Smoke test without the preview/refiner/text-encoder weights:
 #   SKIP_LOAD_MODEL=1 MAGI2_FAKE_TEXT_ENCODER=1 scripts/serve_local_2gpu.sh --resolution 540p
@@ -50,6 +52,16 @@ case "$RESOLUTION" in
   *)     CONFIG=configs/local/2gpu_preview.json ;;
 esac
 
+# Pre-quantized NVFP4 preview checkpoint (scripts/quantize_nvfp4.py): used with
+# MAGI2_MOE_QUANT=nvfp4 when complete; MAGI2_NVFP4_CKPT_HOST=none forces quantize-at-load.
+# Same rule as scripts/run_local_2gpu.sh.
+NVFP4_CKPT="${MAGI2_NVFP4_CKPT_HOST:-$(dirname "$REPO")/ckpt-nvfp4}"
+NVFP4_MOUNT=()
+if [[ "${MAGI2_MOE_QUANT:-}" == nvfp4 && "$NVFP4_CKPT" != none && -f "$NVFP4_CKPT/preview/nvfp4_manifest.json" ]]; then
+  NVFP4_MOUNT=(-v "$NVFP4_CKPT":/ckpt-nvfp4:ro -e MAGI2_NVFP4_CKPT=/ckpt-nvfp4)
+  echo "[serve_local_2gpu] NVFP4 checkpoint -> $NVFP4_CKPT" >&2
+fi
+
 mkdir -p "$CACHE/home" "$CACHE/magi_compiler" "$CACHE/magi_attention" "$CACHE/serve"
 echo "[serve_local_2gpu] container $NAME, http://127.0.0.1:$PORT, mode $RESOLUTION" >&2
 
@@ -64,6 +76,8 @@ docker run --rm --name "$NAME" --gpus all --ipc=host --ulimit memlock=-1 --ulimi
   -e HOME=/tmp/home -e MAGI2_CKPT_ROOT=/ckpt -e PYTHONPATH=/workspace/magi2 \
   -e PYTHONUNBUFFERED=1 \
   -e MAGI2_MOE_FP8="${MAGI2_MOE_FP8:-1}" \
+  -e MAGI2_MOE_QUANT="${MAGI2_MOE_QUANT:-}" \
+  -e MAGI2_NVFP4_BLOCK_SCALE="${MAGI2_NVFP4_BLOCK_SCALE:-}" "${NVFP4_MOUNT[@]}" \
   -e MAGI2_PREVIEW_OFFLOAD_MODE="${MAGI2_PREVIEW_OFFLOAD_MODE:-gpu}" \
   -e MAGI2_TEXT_ENC_OFFLOAD_MODE="${MAGI2_TEXT_ENC_OFFLOAD_MODE:-cpu}" \
   -e MAGI2_REFINER_OFFLOAD_MODE="${MAGI2_REFINER_OFFLOAD_MODE:-roundtrip}" \

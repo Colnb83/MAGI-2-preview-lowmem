@@ -128,7 +128,8 @@ class Service:
     def __init__(self, mode: str, serve_dir: str, keep: int):
         self.mode = mode
         self.quant = os.environ.get("MAGI2_SERVE_QUANT") or (
-            "fp8" if os.environ.get("MAGI2_MOE_FP8", "0") == "1" else "bf16"
+            "nvfp4" if os.environ.get("MAGI2_MOE_QUANT", "").lower() == "nvfp4"
+            else "fp8" if os.environ.get("MAGI2_MOE_FP8", "0") == "1" else "bf16"
         )
         self.jobs_dir = os.path.join(serve_dir, "jobs")
         # Creating this file asks for a clean stop without signalling torchrun
