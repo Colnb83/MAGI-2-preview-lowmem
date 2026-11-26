@@ -21,8 +21,7 @@ from typing import Literal, Optional
 
 import numpy as np
 import torch
-from diffusers.utils import load_image
-from diffusers.video_processor import VideoProcessor
+from inference.utils.diffusers_compat import VideoProcessor, load_image
 from PIL import Image
 
 from inference.common import DistBroadcaster, OffloadMode, OffloadUtils

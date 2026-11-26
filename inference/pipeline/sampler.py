@@ -16,7 +16,7 @@ from typing import Optional
 
 import torch
 import torch.nn.functional as F
-from diffusers.schedulers.scheduling_utils import SchedulerMixin
+from inference.utils.diffusers_compat import SchedulerMixin
 from tqdm import tqdm
 
 from inference.infra.distributed import psm
@@ -457,14 +457,15 @@ from typing import Any, List, Optional, Tuple, Union
 import numpy as np
 import torch
 import torch.nn.functional as F
-from diffusers.configuration_utils import ConfigMixin, register_to_config
-from diffusers.schedulers.scheduling_utils import (
+from inference.utils.diffusers_compat import (
+    ConfigMixin,
     KarrasDiffusionSchedulers,
     SchedulerMixin,
     SchedulerOutput,
+    deprecate,
+    randn_tensor,
+    register_to_config,
 )
-from diffusers.utils import deprecate
-from diffusers.utils.torch_utils import randn_tensor
 
 
 class FlowUniPCMultistepScheduler(SchedulerMixin, ConfigMixin):
@@ -1332,11 +1333,12 @@ from typing import List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
-from diffusers.configuration_utils import ConfigMixin, register_to_config
-from diffusers.schedulers.scheduling_utils import (
+from inference.utils.diffusers_compat import (
+    ConfigMixin,
     KarrasDiffusionSchedulers,
     SchedulerMixin,
     SchedulerOutput,
+    register_to_config,
 )
 
 
