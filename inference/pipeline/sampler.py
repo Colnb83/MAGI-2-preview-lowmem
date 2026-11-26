@@ -20,6 +20,11 @@ from diffusers.schedulers.scheduling_utils import SchedulerMixin
 from tqdm import tqdm
 
 from inference.infra.distributed import psm
+from inference.utils import env_is_true
+
+_MAGI2_PROFILE = env_is_true("MAGI2_PROFILE")
+if _MAGI2_PROFILE:
+    from inference.utils import profiler as _magi2_profiler
 
 from .preview_data_proxy import CFGConfig, Magi2DataProxy, ModelInput, SamplerInput
 
@@ -74,6 +79,10 @@ class Magi2PreviewSampler:
             total=len(sampler_input.video_t_list),
             disable=psm.get_global_rank() != 0,
         )
+        if _MAGI2_PROFILE:
+            progress = _magi2_profiler.iter_steps(
+                progress, total=len(sampler_input.video_t_list)
+            )
         for t, video_cfg, audio_cfg in progress:
             model_input = self.prepare_model_input(
                 latent=latent,
@@ -1324,3 +1333,8 @@ from diffusers.schedulers.scheduling_utils import (
     SchedulerMixin,
     SchedulerOutput,
 )
+
+
+# Per-step profiler (MAGI2_PROFILE=1). No-op, and not even imported, when unset.
+if _MAGI2_PROFILE:
+    _magi2_profiler.install_sampler_hooks(Magi2PreviewSampler)

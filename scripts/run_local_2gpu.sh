@@ -14,6 +14,9 @@
 # (full Wan2.2 decoder), MAGI2_PREVIEW_CACHE_DIR=<dir> (save 540p previews),
 # MAGI2_PREVIEW_CACHE_LOAD=<file> (refiner-only run from a saved preview).
 # Paths are relative to the repo root.
+# Profiling (env): MAGI2_PROFILE=1 prints a per-denoising-step time breakdown
+# (adds cuda synchronize around timed regions; see inference/utils/profiler.py).
+# MAGI2_PROFILE_SKEW=1 additionally separates peer-wait from transfer time.
 # Smoke test without the preview/refiner/text-encoder weights:
 #   SKIP_LOAD_MODEL=1 MAGI2_FAKE_TEXT_ENCODER=1 scripts/run_local_2gpu.sh --resolution 540p --num-inference-steps 2
 set -euo pipefail
@@ -67,6 +70,7 @@ exec docker run --rm --gpus all --ipc=host --ulimit memlock=-1 --ulimit stack=67
   -e MAGI2_TURBO_VAE="${MAGI2_TURBO_VAE:-}" \
   -e MAGI2_PREVIEW_CACHE_DIR="${MAGI2_PREVIEW_CACHE_DIR:-}" \
   -e MAGI2_PREVIEW_CACHE_LOAD="${MAGI2_PREVIEW_CACHE_LOAD:-}" \
+  -e MAGI2_PROFILE="${MAGI2_PROFILE:-}" -e MAGI2_PROFILE_SKEW="${MAGI2_PROFILE_SKEW:-}" \
   -e OMP_NUM_THREADS="${OMP_NUM_THREADS:-16}" \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True -e NCCL_ALGO='^NVLS' \
   -e NCCL_P2P_DISABLE="${NCCL_P2P_DISABLE:-1}" \
