@@ -1190,6 +1190,83 @@ def cmd_filecheck(args) -> dict:
     return res
 
 
+def cmd_streamcheck(args) -> dict:
+    """The production loader itself (stream_load_magi2_model_), once quantising at load from
+    the bf16 checkpoint and once reading the pre-quantised one, as each rank of an ep_size-2
+    run would: every parameter and buffer of the MoE modules must come out identical."""
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    torch = T()
+    import types
+
+    from inference.infra.checkpoint import magi2_checkpointing as ckpting
+    from inference.infra.distributed import psm
+
+    dev = torch.device("cuda")
+    rule = json.load(open(os.path.join(args.nvfp4, "nvfp4_manifest.json")))["quantiser"]["block_scale_rule"]
+    layers = [int(v) for v in args.layers.split(",")]
+
+    def build():
+        root = torch.nn.Module()
+        root.block = torch.nn.Module()
+        root.block.layers = torch.nn.ModuleDict()
+        for layer in layers:
+            holder = torch.nn.Module()
+            holder.mlp = torch.nn.Module()
+            holder.mlp.moe_mlp = _build_moe("nvfp4", 6, dev)
+            root.block.layers[str(layer)] = holder
+        return root
+
+    def tensors(model):
+        out = dict(model.state_dict())
+        out.update({k: v for k, v in model.named_buffers()})  # includes the non-persistent NVFP4 scales
+        return out
+
+    res = {"block_scale_rule": rule, "ranks": {}}
+    ok_all = True
+    orig = (psm.get_world_size, psm.get_local_rank)
+    try:
+        for rank in (0, 1):
+            psm.get_world_size = lambda name=None, _o=orig[0]: 2 if name == "ep" else _o(name)
+            psm.get_local_rank = lambda name=None, _o=orig[1], _r=rank: _r if name == "ep" else _o(name)
+            cfg = types.SimpleNamespace(load=args.ckpt)
+            os.environ["MAGI2_NVFP4_BLOCK_SCALE"] = rule
+            os.environ.pop("MAGI2_NVFP4_CKPT", None)
+            a = build()
+            t0 = time.time()
+            ckpting.stream_load_magi2_model_(a, cfg)
+            t_load = time.time() - t0
+            os.environ["MAGI2_NVFP4_CKPT"] = args.nvfp4_root
+            b = build()
+            t0 = time.time()
+            ckpting.stream_load_magi2_model_(b, cfg)
+            t_file = time.time() - t0
+            ta, tb = tensors(a), tensors(b)
+            diff = [k for k in ta if not torch.equal(ta[k], tb[k])]
+            nonzero = all(bool(v.any()) for k, v in tb.items())
+            # the 1080p flow: release, restore, re-stream only the experts from the file
+            before = {k: v.clone() for k, v in tb.items() if "W_" in k}
+            freed = ckpting.release_preview_experts_(b)
+            b._magi2_engine_config = cfg
+            reloaded = ckpting.reload_preview_experts_(b, cfg)
+            tb2 = tensors(b)
+            diff_reload = [k for k in before if not torch.equal(before[k], tb2[k])]
+            R = {"tensors_compared": len(ta), "different": diff, "all_nonzero": nonzero, "seconds_quantise_at_load": round(t_load, 2),
+                 "seconds_from_file": round(t_file, 2), "release_freed_gib": freed / 2**30, "reloaded": bool(reloaded),
+                 "different_after_release_reload": diff_reload}
+            ok_all &= not diff and not diff_reload and nonzero and bool(reloaded)
+            res["ranks"][str(rank)] = R
+            print(f"rank {rank}: {R}", flush=True)
+            del a, b
+            torch.cuda.empty_cache()
+    finally:
+        psm.get_world_size, psm.get_local_rank = orig
+        os.environ.pop("MAGI2_NVFP4_CKPT", None)
+    res["all_identical"] = bool(ok_all)
+    print("ALL IDENTICAL:", ok_all)
+    return res
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 #  size
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1590,6 +1667,11 @@ def main(argv=None) -> int:
     p.add_argument("--nvfp4", required=True, help="pre-quantised preview dir")
     p.add_argument("--layers", default="2,19,37")
     p.add_argument("--all-other-tensors", action="store_true")
+    p = common(sub.add_parser("streamcheck"))
+    p.add_argument("--ckpt", required=True)
+    p.add_argument("--nvfp4", required=True, help="pre-quantised preview dir")
+    p.add_argument("--nvfp4-root", required=True, help="value for MAGI2_NVFP4_CKPT")
+    p.add_argument("--layers", default="2,10,19,37")
     p = common(sub.add_parser("size"))
     p.add_argument("--anatomy", required=True)
     p = common(sub.add_parser("dequant"))
@@ -1605,7 +1687,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     result = {"anatomy": cmd_anatomy, "crosscheck": cmd_crosscheck, "weights": cmd_weights, "size": cmd_size,
-              "dequant": cmd_dequant, "caps": cmd_caps, "pr24check": cmd_pr24check, "impl": cmd_impl, "realinputs": cmd_realinputs, "filecheck": cmd_filecheck}[args.cmd](args)
+              "dequant": cmd_dequant, "caps": cmd_caps, "pr24check": cmd_pr24check, "impl": cmd_impl, "realinputs": cmd_realinputs, "filecheck": cmd_filecheck, "streamcheck": cmd_streamcheck}[args.cmd](args)
     result["argv"] = sys.argv[1:]
     if args.json:
         Path(args.json).parent.mkdir(parents=True, exist_ok=True)
