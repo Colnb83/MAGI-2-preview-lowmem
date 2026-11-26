@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
+import os
 from typing import Optional
 
 import torch
@@ -43,6 +45,29 @@ def _pad_or_trim(tensor, target_size: int, dim: int, pad_value: float = 0.0):
     slicing[dim] = slice(0, target_size)
     return tensor[tuple(slicing)], current_size
 
+def _cfg_sequential() -> bool:
+    """MAGI2_CFG_SEQUENTIAL=1: run the guidance branches as separate forwards."""
+    return os.environ.get("MAGI2_CFG_SEQUENTIAL", "0") == "1"
+
+
+def _slice_model_input(model_input: ModelInput, index: int, batch_size: int) -> ModelInput:
+    """Batch item ``index`` of a ModelInput, keeping the batch axis (size 1)."""
+    kwargs = {}
+    for field in dataclasses.fields(model_input):
+        value = getattr(model_input, field.name)
+        if isinstance(value, torch.Tensor):
+            if value.ndim == 0 or value.shape[0] != batch_size:
+                raise ValueError(
+                    f"MAGI2_CFG_SEQUENTIAL: ModelInput.{field.name} has shape "
+                    f"{tuple(value.shape)}, expected leading batch axis {batch_size}"
+                )
+            value = value[index : index + 1]
+        elif isinstance(value, (list, tuple)):
+            value = value[index : index + 1]
+        kwargs[field.name] = value
+    return ModelInput(**kwargs)
+
+
 class Magi2PreviewSampler:
     def __init__(
         self,
@@ -60,10 +85,38 @@ class Magi2PreviewSampler:
         self.step_callback = None
 
     def forward(self, model_input: ModelInput) -> tuple[torch.Tensor, torch.Tensor]:
+        if _cfg_sequential() and model_input.x_t.shape[0] > 1:
+            return self._forward_sequential(model_input)
         model_input = self.data_proxy.process_input(model_input)
         self.model.to(self.device)
         model_output = self.model(*model_input)
         return self.data_proxy.process_output(model_output)
+
+    def _forward_sequential(
+        self, model_input: ModelInput
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """MAGI2_CFG_SEQUENTIAL=1: one model forward per guidance branch.
+
+        The packed forward concatenates the cond and uncond sequences; attention
+        already treats them as separate varlen sequences and every other op is
+        per token, so running them one after the other gives the same prediction
+        up to floating-point ordering while halving the tokens (activations,
+        routing buffers) alive at once. Outputs are concatenated back along the
+        batch axis, so ``cfg_velocity`` is unchanged.
+        """
+        batch_size = model_input.x_t.shape[0]
+        self.model.to(self.device)
+        videos, audios = [], []
+        for i in range(batch_size):
+            single = _slice_model_input(model_input, i, batch_size)
+            packed_input = self.data_proxy.process_input(single)
+            model_output = self.model(*packed_input)
+            del packed_input
+            video, audio = self.data_proxy.process_output(model_output)
+            del model_output
+            videos.append(video)
+            audios.append(audio)
+        return torch.cat(videos, dim=0), torch.cat(audios, dim=0)
 
     def sample(
         self, sampler_input: SamplerInput,
