@@ -85,6 +85,7 @@ env MAGI2_MOE_QUANT=nvfp4 scripts/run_local_2gpu.sh --resolution 540p --seed 42 
 | `nvfp4_ckpt_comfyui_100.mp4` | NVFP4 checkpoint, generated from ComfyUI through the service |
 | `nvfp4_ckpt_comfyui_100_comfy_saved.mp4` | the same clip as re-encoded by ComfyUI's Save Video |
 | `steps_50.mp4`, `steps_32.mp4` | FP8 at 50 and 32 steps |
+| `orangutan_rollercoaster.mp4`, `orangutan_rollercoaster_1080p.mp4` | your sample prompt at 540p and 1080p, NVFP4 checkpoint, two GPUs |
 
 I did not judge visual quality. Measured facts only: every clip is 896x512, 12.5 fps,
 10 s, with audio between -40.7 and -43.5 dB mean (not silent). The NVFP4 experts carry about
@@ -115,9 +116,14 @@ differences between any two runs are expected.
 
 ## Unverified and open
 
-- **1080p through the service.** The refiner stage starts and reports progress, but no 1080p
-  job has completed (the first 1080p decode did not finish inside a 9-minute test, without
-  weights). 1080p with NVFP4 was not run at all. Treat 1080p in the service as untested.
+- **1080p works on two cards through the launcher, not yet through the service.** Run on
+  26 Nov with NVFP4: `--resolution 1080p`, 36 min 35 s, peak 89.1 / 94.6 GiB (GPU 1 within
+  1 GiB of full during the refiner), clip `clips/orangutan_rollercoaster_1080p.mp4`. Through
+  the service, no 1080p job has completed (the first 1080p decode did not finish inside a
+  9-minute test without weights; the real decode took 6 minutes). Treat 1080p in the service
+  as untested.
+- **1080p on a single card does not fit.** The refiner's attention runs out of memory on its
+  first forward even with only the refiner on the card. It would need chunked attention.
 - **The ComfyUI progress bar and Cancel in a browser.** Both were exercised over ComfyUI's
   HTTP API (cancel against a mock, progress against the real service), not looked at in the
   UI.
