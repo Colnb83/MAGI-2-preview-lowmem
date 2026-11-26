@@ -869,18 +869,19 @@ def main():
         sync.enter_job(seq)
         t0 = time.monotonic()
         state, error, result = "ok", None, None
+        ret = None
         try:
             ret = run_job(pipeline, spec, on_progress)
             if rank == 0:
                 sync.collectives_done()
                 result = collect_result(spec, ret)
-            del ret
         except JobCancelled:
             state = "cancelled"
         except Exception as exc:  # noqa: BLE001 - the service must outlive a bad job
             state, error = "error", f"{type(exc).__name__}: {exc}"
             print(f"[magi2-serve] rank {rank}: job {spec['job_id']} failed:\n{traceback.format_exc()}",
                   file=sys.stderr, flush=True)
+        ret = None  # drop the decoded frames/audio whether or not the job succeeded
         if state != "ok":
             gc.collect()
             torch.cuda.empty_cache()
