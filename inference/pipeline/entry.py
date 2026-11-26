@@ -106,6 +106,15 @@ def _load_samples(path: str) -> list[dict]:
 
 
 def _init_distributed(config: Magi2Config):
+    if os.environ.get("MAGI2_NO_DIST", "0") == "1":
+        # Single process, no torch.distributed / NCCL: psm reports world size 1
+        # for every axis when no process group exists.
+        assert config.engine_config.cp_size == 1 and config.engine_config.ep_size == 1, (
+            "MAGI2_NO_DIST=1 requires cp_size=1 and ep_size=1"
+        )
+        torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+        print_rank_0("[magi2] single process: torch.distributed not initialized (cp=1 ep=1)")
+        return
     if not dist.is_initialized():
         dist.init_process_group(backend=config.engine_config.distributed_backend)
     local_rank = int(os.environ.get("LOCAL_RANK", dist.get_rank()))
