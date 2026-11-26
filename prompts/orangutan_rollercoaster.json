@@ -1,0 +1,312 @@
+{
+  "global_layer": {
+    "context": "A single continuous on-ride shot from a camera mounted on the front of a rollercoaster train, looking back at the riders in the front row.",
+    "description": "Two orangutans ride in the front car of a wooden rollercoaster on a sunny afternoon. The train clicks up to the top of the lift hill, tips over the crest and plunges down the first drop, and the orangutans' long hair streams back as they whoop with their arms in the air.",
+    "aesthetics": {
+      "style": "photorealistic action-camera footage, wide-angle on-ride video",
+      "contrast": "bright and punchy, crisp highlights on the hair and the lap bar, clean shadows under the chins",
+      "saturation": "vivid, warm orange fur against a deep blue sky and a red train",
+      "color_scheme": "burnt orange and russet fur, glossy red car, pale weathered timber track, saturated blue sky with a few white clouds",
+      "mood_atmosphere": "joyful, giddy, and exhilarating"
+    },
+    "audio_baseline": {
+      "ambience": "an open-air amusement park heard from high up: steady wind, distant carousel organ music and a faint crowd far below",
+      "dialogue": {
+        "language": "none",
+        "speaker_tags": []
+      }
+    },
+    "objects_static": [
+      {
+        "object_id": "<object 1>",
+        "description": "the front car of a rollercoaster train with a padded lap bar",
+        "shape_and_color": "a glossy red open-top car with a chrome grab rail and a black padded lap bar across both riders",
+        "texture": "polished painted metal, slightly scuffed padding",
+        "relative_size": "fills the lower third of the frame",
+        "position": "bottom of frame, the lap bar running across the foreground",
+        "orientation": "facing the camera, the track stretching away behind it"
+      },
+      {
+        "object_id": "<object 2>",
+        "description": "a wooden rollercoaster track and its lattice support structure",
+        "shape_and_color": "pale sun-bleached timber rails and crossed beams with steel running strips",
+        "texture": "weathered wood grain and bolted joints",
+        "relative_size": "stretches into the distance behind the train",
+        "position": "behind and below the riders, receding to the horizon",
+        "orientation": "rising behind the train at first, then falling away steeply"
+      }
+    ],
+    "video_metadata": {
+      "duration": 10.0,
+      "aspect_ratio": "16:9"
+    },
+    "lighting_baseline": {
+      "conditions": "clear mid-afternoon sunlight on a cloudless summer day",
+      "direction": "high sun from the front left, lighting the orangutans' faces",
+      "shadows": "short, sharp shadows under the brows and the lap bar",
+      "source_consistency": "the sunlight stays constant; only the angle on the faces shifts slightly as the train tilts over the crest"
+    },
+    "environment_baseline": {
+      "background_setting": "the top of a tall wooden rollercoaster above a colorful amusement park, with a Ferris wheel, striped tents and green trees small and far below, and open blue sky above"
+    },
+    "alive_subjects_static": [
+      {
+        "subject_id": "<subject 1>",
+        "description": "a large adult male orangutan seated on the left of the front row",
+        "position": "left half of frame, chest and head above the lap bar",
+        "orientation": "facing the camera",
+        "visual_attributes": {
+          "species": "Bornean orangutan (Pongo pygmaeus)",
+          "age_group": "adult male",
+          "facial_features": "wide dark cheek pads, a broad throat pouch, small deep-set brown eyes, a wispy orange beard",
+          "coat": "long, shaggy, deep russet-orange hair on the arms and shoulders",
+          "appearance_details": "very long arms, big leathery dark-grey hands gripping the lap bar"
+        }
+      },
+      {
+        "subject_id": "<subject 2>",
+        "description": "a smaller young orangutan seated on the right of the front row",
+        "position": "right half of frame, chest and head above the lap bar",
+        "orientation": "facing the camera, leaning slightly toward the larger orangutan",
+        "visual_attributes": {
+          "species": "Bornean orangutan (Pongo pygmaeus)",
+          "age_group": "juvenile",
+          "facial_features": "a smooth pale face with no cheek pads, large round bright eyes, pink skin around the eyes and mouth",
+          "coat": "fluffy, bright orange hair standing up in a tuft on top of the head",
+          "appearance_details": "slender long arms and small hands, noticeably smaller than the adult beside it"
+        }
+      }
+    ],
+    "camera_cinematography": {
+      "overall_camera_style": "fixed on-ride camera bolted to the front of the train, facing backward at the riders, shaking slightly with the car",
+      "default_depth_of_field": "deep focus, the orangutans sharp and the park behind them clearly readable",
+      "lens_focal_length": "16mm wide angle"
+    }
+  },
+  "dynamic_layer": {
+    "timeline_segments": [
+      {
+        "segment_basic_info": {
+          "timestamp_range": "00:00.0-00:04.0",
+          "segment_description": "The train climbs the last few meters of the lift hill. Both orangutans hold the lap bar and look around; the young one bounces in its seat and the big male slowly raises his eyebrows as the crest approaches.",
+          "active_background": "the lift hill track slides steadily downward behind the train and the park shrinks far below",
+          "camera_delta": {
+            "focus": "held on both orangutans' faces",
+            "camera_position": "at chest height on the nose of the car, about one meter from the riders, tilted slightly upward",
+            "composition": "symmetrical two-shot, the adult on the left and the juvenile on the right, the lap bar across the bottom of frame, sky and track behind",
+            "camera_movement": {
+              "type": "locked to the train",
+              "direction": "moving backward and upward with the car",
+              "intensity": "slow and steady with a small rhythmic judder"
+            }
+          }
+        },
+        "objects": [
+          {
+            "object_id": "<object 1>",
+            "timestamp": "00:00.0-00:04.0",
+            "number_of_objects": 1,
+            "dynamic_state": {
+              "state_change": "the car is hauled up the incline by the lift chain",
+              "motion_detail": "it jerks gently with each link of the chain"
+            },
+            "spatial_position": {
+              "location": "lower third of frame",
+              "relative_size": "large",
+              "orientation": "nose pointing up the hill"
+            }
+          }
+        ],
+        "alive_subjects": [
+          {
+            "subject_id": "<subject 1>",
+            "timestamp": "00:00.0-00:04.0",
+            "number_of_subjects": 1,
+            "spatial_position": {
+              "location": "left half of frame",
+              "relative_size": "head and shoulders fill about a third of the frame",
+              "orientation": "facing camera, head turning slowly to look over the side"
+            },
+            "action": {
+              "primary_action": "gripping the lap bar and peering over the side of the car",
+              "body_configuration": "sitting upright, both huge hands wrapped around the bar, shoulders hunched",
+              "motion_detail": "the long shoulder hair lifts a little in the breeze; the head turns to look down, then back to camera with raised brows",
+              "interaction": "glances at the young orangutan beside him",
+              "facial_expression": "wary and wide-eyed, lips pressed together"
+            }
+          },
+          {
+            "subject_id": "<subject 2>",
+            "timestamp": "00:00.0-00:04.0",
+            "number_of_subjects": 1,
+            "spatial_position": {
+              "location": "right half of frame",
+              "relative_size": "smaller than the adult, head level with his shoulder",
+              "orientation": "facing camera"
+            },
+            "action": {
+              "primary_action": "bouncing with excitement and patting the lap bar",
+              "body_configuration": "sitting forward, one hand on the bar, the other tapping it",
+              "motion_detail": "the tuft of hair on its head bobs with each bounce; it looks up at the sky, then at the adult",
+              "interaction": "nudges the adult's arm with its shoulder",
+              "facial_expression": "eager open-mouthed play face with the lower teeth showing"
+            }
+          }
+        ],
+        "text_render": [],
+        "causal_events": [
+          {
+            "event_id": "event 1",
+            "timestamp_range": "00:03.2-00:04.0",
+            "trigger": "the front car reaches the top of the lift hill and the chain releases",
+            "effect_outcome": "the clicking stops and the car levels out and hangs for a moment at the crest",
+            "physics": "the train coasts over the top, losing the upward pull before gravity takes over"
+          }
+        ],
+        "audio": {
+          "dialogue_lines": [],
+          "ambience_deltas": [
+            {
+              "timestamp_range": "00:00.0-00:04.0",
+              "ambience": "light wind at height, distant carousel organ music and faint crowd noise from far below"
+            }
+          ],
+          "special_audio_events": [
+            {
+              "timestamp": "00:00.0-00:03.4",
+              "sound_description": "loud, regular metallic clack-clack-clack of the anti-rollback ratchet on the lift chain",
+              "visual_sync": "each clack matches a small judder of the car"
+            },
+            {
+              "timestamp": "00:01.5-00:02.6",
+              "sound_description": "quick, excited high-pitched orangutan squeaks and kiss-squeak sounds from the young one",
+              "visual_sync": "matches the juvenile bouncing with its mouth open"
+            },
+            {
+              "timestamp": "00:03.4-00:04.0",
+              "sound_description": "the clacking stops; a short creak of timber and a low nervous grunt from the big male",
+              "visual_sync": "matches the car leveling at the crest and the adult's raised brows"
+            }
+          ]
+        }
+      },
+      {
+        "segment_basic_info": {
+          "timestamp_range": "00:04.0-00:10.0",
+          "segment_description": "The train tips over the crest and plunges down the first drop. Wind blasts the orangutans' long hair straight back; the young one throws both arms in the air and shrieks with delight, and after a moment the big male lets go of the bar, raises his enormous arms too and lets out a long booming call, cheek pads and lips flapping in the wind.",
+          "active_background": "the track behind the train swings up and rushes away at speed; the horizon tilts and the park streaks past below",
+          "camera_delta": {
+            "focus": "held on both orangutans' faces",
+            "camera_position": "fixed to the nose of the car, now pointing back up the drop",
+            "composition": "two-shot, the riders' raised arms reaching the top of the frame, the steep track falling away behind them",
+            "camera_movement": {
+              "type": "locked to the train",
+              "direction": "diving forward and down with the car",
+              "intensity": "fast, with strong vibration and a slight roll"
+            }
+          }
+        },
+        "objects": [
+          {
+            "object_id": "<object 2>",
+            "timestamp": "00:04.0-00:10.0",
+            "number_of_objects": 1,
+            "dynamic_state": {
+              "state_change": "the track drops away steeply behind the accelerating train",
+              "motion_detail": "the timber lattice blurs past the edges of the frame"
+            },
+            "spatial_position": {
+              "location": "behind the riders, climbing toward the top of frame",
+              "relative_size": "large, receding quickly",
+              "orientation": "steeply inclined"
+            }
+          }
+        ],
+        "alive_subjects": [
+          {
+            "subject_id": "<subject 2>",
+            "timestamp": "00:04.0-00:10.0",
+            "number_of_subjects": 1,
+            "spatial_position": {
+              "location": "right half of frame",
+              "relative_size": "head and raised arms span the right side of the frame",
+              "orientation": "facing camera"
+            },
+            "action": {
+              "primary_action": "throwing both arms straight up and shrieking with joy",
+              "body_configuration": "pressed back in the seat, long thin arms fully extended overhead, fingers spread",
+              "motion_detail": "the orange hair on its head and arms is blown flat and streams backward; its cheeks ripple in the wind",
+              "interaction": "leans into the adult as the car rolls slightly",
+              "facial_expression": "huge open-mouthed laughing play face, eyes wide"
+            }
+          },
+          {
+            "subject_id": "<subject 1>",
+            "timestamp": "00:04.0-00:10.0",
+            "number_of_subjects": 1,
+            "spatial_position": {
+              "location": "left half of frame",
+              "relative_size": "head, cheek pads and raised arms fill the left side of the frame",
+              "orientation": "facing camera"
+            },
+            "action": {
+              "primary_action": "clinging to the bar, then letting go and raising both arms while giving a long call",
+              "body_configuration": "first hunched and gripping, then at about six seconds both very long arms rise above the head",
+              "motion_detail": "the long russet hair on his arms and shoulders whips backward like streamers; the cheek pads and loose lips flutter; the throat pouch swells as he calls",
+              "interaction": "arms rise alongside the juvenile's",
+              "facial_expression": "eyes squeezed half shut, mouth wide open in a roaring grin"
+            }
+          }
+        ],
+        "text_render": [],
+        "causal_events": [
+          {
+            "event_id": "event 2",
+            "timestamp_range": "00:04.0-00:05.5",
+            "trigger": "the train tips over the crest and accelerates down the drop",
+            "effect_outcome": "a blast of wind hits the riders and all of their long hair is blown straight back",
+            "physics": "the train accelerates under gravity; the airflow increases with speed and pushes loose hair and skin backward"
+          },
+          {
+            "event_id": "event 3",
+            "timestamp_range": "00:08.5-00:10.0",
+            "trigger": "the train reaches the bottom of the drop and pulls into the next rise",
+            "effect_outcome": "both orangutans are pressed down into their seats and their raised arms dip, then bounce back up",
+            "physics": "strong positive g-force at the bottom of the curve compresses the riders into the seat"
+          }
+        ],
+        "audio": {
+          "dialogue_lines": [],
+          "ambience_deltas": [
+            {
+              "timestamp_range": "00:04.0-00:10.0",
+              "ambience": "the wind swells into a loud rushing roar that drowns out the distant park music"
+            }
+          ],
+          "special_audio_events": [
+            {
+              "timestamp": "00:04.2-00:10.0",
+              "sound_description": "a deep, growing rumble and roar of steel wheels on a wooden track, with rattling timber",
+              "visual_sync": "builds as the track rushes away behind the train"
+            },
+            {
+              "timestamp": "00:04.6-00:07.0",
+              "sound_description": "a long, high, delighted shriek from the young orangutan, wavering in the wind",
+              "visual_sync": "matches the juvenile's wide open mouth and raised arms"
+            },
+            {
+              "timestamp": "00:06.2-00:09.5",
+              "sound_description": "a deep, booming orangutan long call from the big male: a series of rolling bellows rising and then falling into bubbling grunts",
+              "visual_sync": "matches the adult's open mouth and swelling throat pouch as his arms go up"
+            },
+            {
+              "timestamp": "00:08.6",
+              "sound_description": "a heavy whoosh and thump as the train hits the bottom of the drop",
+              "visual_sync": "matches the riders being pressed into their seats"
+            }
+          ]
+        }
+      }
+    ]
+  }
+}
