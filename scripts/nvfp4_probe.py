@@ -1037,6 +1037,95 @@ def cmd_impl(args) -> dict:
     return res
 
 
+def cmd_realinputs(args) -> dict:
+    """MoE output error on REAL activations and routing captured by MAGI2_MOE_DUMP_DIR
+    (rank 0 of an ep_size-2 run: all tokens x the 6 local heads = experts 0..1535)."""
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    torch = T()
+    from safetensors import safe_open
+
+    from inference.flash_mh_moe import flash_mh_moe_fwd, flash_mh_moe_global_sort
+    from inference.flash_mh_moe.nvfp4 import nvfp4_dequant_experts, nvfp4_quantize_experts, pack_device_layout
+
+    dev = torch.device("cuda")
+    wmap = json.load(open(os.path.join(args.ckpt, "model.safetensors.index.json")))["weight_map"]
+    res = {"dumps": {}}
+    for path in sorted(glob.glob(os.path.join(args.dump_dir, "moe_key*_call*.pt"))):
+        t0 = time.time()
+        d = torch.load(path, map_location="cpu")
+        layer = d["moe_key"] + args.first_moe_layer
+        x = d["x_heads"].to(dev)
+        tp, ti = d["topk_probs"].to(dev), d["topk_indices"].to(dev)
+        S, Hl, D = x.shape
+        E = Hl * 256
+        e0 = d["ep_rank"] * E
+        pre = f"block.layers.{layer}.mlp.moe_mlp."
+        W, small = {}, {}
+        for name in EXPERT_NAMES + ("gate", "router.expert_bias_ema"):
+            with safe_open(os.path.join(args.ckpt, wmap[pre + name]), framework="pt") as h:
+                (W if name in EXPERT_NAMES else small)[name] = h.get_slice(pre + name)[e0 : e0 + E].to(dev)
+        R = {"layer": layer, "call": d["call"], "x_shape": list(x.shape), "x_dtype": str(x.dtype), "x_rms": float(x.float().square().mean().sqrt()),
+             "x_rms_per_head": [round(float(v), 4) for v in x.float().square().mean(dim=(0, 2)).sqrt()],
+             "x_abs_max": float(x.float().abs().max())}
+        # the dump belongs to this layer iff the layer's real router reproduces the dumped routing
+        m = {q: _build_moe(q, Hl, dev) for q in ("fp8", "nvfp4")}
+        for mod in m.values():
+            mod.gate.copy_(small["gate"])
+            mod.router.expert_bias.copy_(small["router.expert_bias_ema"])
+            for name in EXPERT_NAMES:
+                mod.load_expert_weight_(name, W[name])
+        tp2, ti2 = m["nvfp4"]._route(x)
+        R["routing_reproduced_by_this_layers_router"] = {
+            "indices_equal_frac": float((ti2 == ti).float().mean()),
+            "probs_max_abs_diff": float((tp2.float() - tp.float()).abs().max())}
+        gid, pr, eo = flash_mh_moe_global_sort(topk_probs=tp, topk_indices=ti, num_experts=256)
+        cnt = (eo[1:] - eo[:-1]).double()
+        R["routing"] = {"pairs": int(gid.numel()), "experts_used": int((cnt > 0).sum()), "of": E, "max_load": int(cnt.max()),
+                        "median_load": float(cnt.median()), "prob_mean": float(pr.mean())}
+        y_ref = _moe_reference(x, gid, pr, eo, 256, W)
+        R["ref_out_rms"] = float(y_ref.double().square().mean().sqrt())
+
+        def score(w):
+            y = _moe_reference(x, gid, pr, eo, 256, w)
+            yd, rd = y.double(), y_ref.double()
+            tok = ((yd - rd).square().sum(-1) / rd.square().sum(-1).clamp_min(1e-300)).sqrt()
+            return {"rel_l2": _rel(y, y_ref), "cosine": float((yd * rd).sum() / (yd.norm() * rd.norm())),
+                    "per_head": [round(_rel(y[:, h], y_ref[:, h]), 5) for h in range(Hl)],
+                    "per_token_head": _quantiles(tok)}
+
+        R["out"] = {}
+        for q in ("fp8", "nvfp4"):
+            wq = {n: m[q]._expert_weight(n) for n in EXPERT_NAMES}
+            R["out"][f"{q}_model_path" if q == "nvfp4" else "fp8_fork"] = score(wq)
+            y_k = flash_mh_moe_fwd(x=x, gather_ids=gid, probs=pr, expert_offsets=eo, **wq).float()
+            R["out"][f"{q}_triton_kernel_vs_bf16_fp32_reference"] = {"rel_l2": _rel(y_k, y_ref)}
+            if q == "nvfp4":
+                for only in EXPERT_NAMES:
+                    R["out"][f"nvfp4_only_{only}"] = {"rel_l2": _rel(_moe_reference(x, gid, pr, eo, 256, {n: (wq[n] if n == only else W[n]) for n in EXPERT_NAMES}), y_ref)}
+            del wq
+        y_k = flash_mh_moe_fwd(x=x, gather_ids=gid, probs=pr, expert_offsets=eo, **W).float()
+        R["out"]["bf16_triton_kernel_vs_bf16_fp32_reference"] = {"rel_l2": _rel(y_k, y_ref)}
+        wq = {}
+        for n in EXPERT_NAMES:
+            parts = []
+            for c0 in range(0, E, 128):
+                codes, bcode, sc = nvfp4_quantize_experts(W[n][c0 : c0 + 128], block_scale="mse")
+                parts.append(nvfp4_dequant_experts(*pack_device_layout(codes, bcode), sc))
+            wq[n] = torch.cat(parts)
+        R["out"]["nvfp4_mse_block_scales"] = score(wq)
+        del wq, m, W, x, y_ref
+        torch.cuda.empty_cache()
+        R["seconds"] = time.time() - t0
+        o = R["out"]
+        print(f"layer {layer}: x rms {R['x_rms']:.3f} experts used {R['routing']['experts_used']}/{E} route ok {R['routing_reproduced_by_this_layers_router']['indices_equal_frac']:.4f} | "
+              f"fp8 {o['fp8_fork']['rel_l2']:.4f} nvfp4 {o['nvfp4_model_path']['rel_l2']:.4f} nvfp4_mse {o['nvfp4_mse_block_scales']['rel_l2']:.4f} | "
+              f"only gate/up/down {o['nvfp4_only_W_gate']['rel_l2']:.4f}/{o['nvfp4_only_W_up']['rel_l2']:.4f}/{o['nvfp4_only_W_down']['rel_l2']:.4f} | "
+              f"kernel bf16 {o['bf16_triton_kernel_vs_bf16_fp32_reference']['rel_l2']:.4f} nvfp4 {o['nvfp4_triton_kernel_vs_bf16_fp32_reference']['rel_l2']:.4f} [{R['seconds']:.0f}s]", flush=True)
+        res["dumps"][os.path.basename(path)] = R
+    return res
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 #  size
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1428,6 +1517,10 @@ def main(argv=None) -> int:
     p.add_argument("--tokens", type=int, default=4096)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--calls", type=int, default=10)
+    p = common(sub.add_parser("realinputs"))
+    p.add_argument("--ckpt", required=True)
+    p.add_argument("--dump-dir", required=True)
+    p.add_argument("--first-moe-layer", type=int, default=2, help="layer of MoE module 0 (creation order)")
     p = common(sub.add_parser("size"))
     p.add_argument("--anatomy", required=True)
     p = common(sub.add_parser("dequant"))
@@ -1443,7 +1536,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     result = {"anatomy": cmd_anatomy, "crosscheck": cmd_crosscheck, "weights": cmd_weights, "size": cmd_size,
-              "dequant": cmd_dequant, "caps": cmd_caps, "pr24check": cmd_pr24check, "impl": cmd_impl}[args.cmd](args)
+              "dequant": cmd_dequant, "caps": cmd_caps, "pr24check": cmd_pr24check, "impl": cmd_impl, "realinputs": cmd_realinputs}[args.cmd](args)
     result["argv"] = sys.argv[1:]
     if args.json:
         Path(args.json).parent.mkdir(parents=True, exist_ok=True)
