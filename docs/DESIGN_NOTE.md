@@ -84,11 +84,16 @@ share a card with a full preview copy (it would need the preview released first,
 today); or the remaining 75 % (attention above all) limits the gain to the estimate above
 and no more.
 
-Supporting facts from the single-process experiment (`RUNTIME_PORT_REPORT.md`): one process
-on one GPU ran the full 540p forward at 18.6 s/step with both branches and half the experts,
-peaking at 87 to 91 GiB. That is the "everything on one card" layout; it is slower than two
-GPUs and does not fit with real experts, which is why the proposal keeps both cards busy
-with one branch each instead.
+Supporting facts from the single-process experiments. With synthetic weights and half the
+experts, one process on one GPU ran the full 540p forward at 18.6 s/step, peaking at 87 to
+91 GiB (`RUNTIME_PORT_REPORT.md`). With the real NVFP4 checkpoint (tested 26 Nov,
+`tools/run_1gpu.sh`): 70.3 GiB allocated after load; compiled mode ran out of memory on the
+second step; eager mode (`MAGI_COMPILE_COMPILE_MODE=NONE`) completed at 21.4 to 22.3 s/step
+with a 93.2 GiB peak on a 95.0 GiB card. So "everything on one card, both branches" works
+only in eager mode, with under 1 GiB to spare, and at about half the two-GPU speed. One
+branch per card halves the tokens each card processes, which is why the proposal keeps both
+cards busy instead; the same test suggests its working memory would be well below this
+peak, but that is not measured.
 
 **Recommendation:** worth doing, as the next step, if the NVFP4 clips look acceptable to
 you. If they do not, the same change is not available with FP8 (a full FP8 copy is 120 GB),

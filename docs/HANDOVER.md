@@ -96,10 +96,13 @@ differences between any two runs are expected.
 
 ## What did not work, or was found wrong
 
-- **A single 96 GB card cannot hold the model yet.** NVFP4 makes the weights fit (66.9 GiB)
-  but the working memory does not: a one-GPU run with half the experts already peaked at 87
-  to 91 GiB. That is why the result is a two-GPU service, not a native single-GPU ComfyUI
-  model.
+- **A single 96 GB card holds the model only just, and slowly.** Tested on 26 Nov with the
+  real NVFP4 checkpoint in one process on GPU 0 at 540p (branch `exp/1gpu-nvfp4`, worktree
+  `wt-1gpu`, `tools/run_1gpu.sh`): with the compiler on it ran out of memory on the second
+  step; with `MAGI_COMPILE_COMPILE_MODE=NONE` (eager) it completed, at 21.4 to 22.3 s/step
+  against 11.7 on two cards, peaking at 93.2 GiB allocated of a 95.0 GiB card. That leaves
+  under 1 GiB, so it would not fit on GPU 1, which carries the desktop. My earlier statement
+  here that one card "cannot hold the model" was a projection and was wrong for eager mode.
 - **The brief had several wrong facts** (experts per GPU 1,536 not 768, about 115k tokens not
   30k, and others): `notes/SOURCE_AUDIT.md`.
 - **MAGI-2 was not ported into ComfyUI.** The model runs in its own Docker service; ComfyUI
