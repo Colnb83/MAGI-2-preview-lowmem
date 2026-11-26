@@ -168,10 +168,16 @@ def moe_backward(x, grad_y, gather_ids, probs, expert_offsets, W_gate, W_up, W_d
 
 
 class MoEFunction(torch.autograd.Function):
-    """Expert kernel with a backward for ``x`` and ``probs`` (weights are constants)."""
+    """Expert kernel with a backward for ``x`` and ``probs`` (weights are constants).
+
+    The weights are passed as a callable returning ``(W_gate, W_up, W_down)`` and are
+    produced again in backward. A whole layer of dequantised experts is 5.6 GiB:
+    keeping them on the graph node would pin every layer's copy until backward
+    (gradient checkpointing does not drop Python attributes of a node)."""
 
     @staticmethod
-    def forward(ctx, x, probs, gather_ids, expert_offsets, W_gate, W_up, W_down):
+    def forward(ctx, x, probs, gather_ids, expert_offsets, weight_fn):
+        W_gate, W_up, W_down = weight_fn()
         if x.is_cuda and x.dtype == torch.bfloat16:
             from inference.flash_mh_moe.fwd import flash_mh_moe_fwd
 
@@ -181,25 +187,23 @@ class MoEFunction(torch.autograd.Function):
             )
         else:
             y = moe_forward_reference(x, gather_ids, probs, expert_offsets, W_gate, W_up, W_down)
-        # The dequantised weights are kept alive until this node's backward has run.
-        # With per-layer gradient checkpointing only one layer's graph exists at a time.
-        ctx.save_for_backward(x, probs)
-        ctx.consts = (gather_ids, expert_offsets, W_gate, W_up, W_down)
+        ctx.save_for_backward(x, probs, gather_ids, expert_offsets)
+        ctx.weight_fn = weight_fn
         return y
 
     @staticmethod
     def backward(ctx, grad_y):
-        x, probs = ctx.saved_tensors
-        gather_ids, expert_offsets, W_gate, W_up, W_down = ctx.consts
+        x, probs, gather_ids, expert_offsets = ctx.saved_tensors
+        W_gate, W_up, W_down = ctx.weight_fn()
         need_x, need_probs = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
         gx, gp = moe_backward(
             x, grad_y, gather_ids, probs, expert_offsets, W_gate, W_up, W_down,
             need_x=need_x, need_probs=need_probs,
         )
-        ctx.consts = None
-        return gx, gp, None, None, None, None, None
+        return gx, gp, None, None, None
 
 
-def moe_apply(x, gather_ids, probs, expert_offsets, W_gate, W_up, W_down):
-    """Drop-in for ``flash_mh_moe_fwd`` that autograd can differentiate."""
-    return MoEFunction.apply(x, probs, gather_ids, expert_offsets, W_gate, W_up, W_down)
+def moe_apply(x, gather_ids, probs, expert_offsets, weight_fn):
+    """Differentiable stand-in for ``flash_mh_moe_fwd``. ``weight_fn()`` returns the
+    three (constant) expert weight tensors."""
+    return MoEFunction.apply(x, probs, gather_ids, expert_offsets, weight_fn)
