@@ -55,6 +55,8 @@ exec docker run --rm --gpus all --ipc=host --ulimit memlock=-1 --ulimit stack=67
   -e HOME=/tmp/home -e MAGI2_CKPT_ROOT=/ckpt -e PYTHONPATH=/workspace/magi2 \
   -e MAGI2_MOE_FP8="${MAGI2_MOE_FP8:-1}" \
   -e MAGI2_MOE_QUANT="${MAGI2_MOE_QUANT:-}" \
+  -e MAGI2_MOE_DUMP_DIR="${MAGI2_MOE_DUMP_DIR:-}" -e MAGI2_MOE_DUMP_CALL="${MAGI2_MOE_DUMP_CALL:-1}" \
+  -e MAGI2_MOE_DUMP_KEYS="${MAGI2_MOE_DUMP_KEYS:-0,1,8,17,26,34,35}" \
   -e MAGI2_PREVIEW_OFFLOAD_MODE="${MAGI2_PREVIEW_OFFLOAD_MODE:-gpu}" \
   -e MAGI2_TEXT_ENC_OFFLOAD_MODE="${MAGI2_TEXT_ENC_OFFLOAD_MODE:-cpu}" \
   -e MAGI2_REFINER_OFFLOAD_MODE="${MAGI2_REFINER_OFFLOAD_MODE:-roundtrip}" \

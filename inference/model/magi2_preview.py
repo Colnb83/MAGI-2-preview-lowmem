@@ -2676,6 +2676,12 @@ class CoreMultiHeadMoE(nn.Module):
                     ),
                     persistent=False,
                 )
+        # Debug: MAGI2_MOE_DUMP_DIR=<dir> saves this layer's MoE inputs and
+        # routing (rank 0 only) at forward call MAGI2_MOE_DUMP_CALL (default 1,
+        # i.e. the second denoising step) for the MoE modules listed in
+        # MAGI2_MOE_DUMP_KEYS (creation order, default "0,1,8,17,26,34,35").
+        self._dump_dir = os.environ.get("MAGI2_MOE_DUMP_DIR") or None
+        self._dump_calls = 0
         self.router = nn.Module()
         self.router.register_buffer(
             "expert_bias",
@@ -2822,6 +2828,30 @@ class CoreMultiHeadMoE(nn.Module):
             bscale[e0 : e0 + 128].copy_(bcode_t)
             scale[e0 : e0 + 128].copy_(s)
 
+    def _maybe_dump_inputs(
+        self, x_heads: torch.Tensor, topk_probs: torch.Tensor, topk_indices: torch.Tensor
+    ) -> None:
+        call = self._dump_calls
+        self._dump_calls += 1
+        if psm.get_global_rank() != 0 or call != int(os.environ.get("MAGI2_MOE_DUMP_CALL", "1")):
+            return
+        keys = os.environ.get("MAGI2_MOE_DUMP_KEYS", "0,1,8,17,26,34,35").split(",")
+        if str(self._moe_key) not in keys:
+            return
+        os.makedirs(self._dump_dir, exist_ok=True)
+        torch.save(
+            {
+                "moe_key": self._moe_key,
+                "call": call,
+                "ep_rank": psm.get_local_rank("ep"),
+                "ep_size": self.ep_size,
+                "x_heads": x_heads.detach().cpu(),
+                "topk_probs": topk_probs.detach().cpu(),
+                "topk_indices": topk_indices.detach().cpu(),
+            },
+            os.path.join(self._dump_dir, f"moe_key{self._moe_key:02d}_call{call}.pt"),
+        )
+
     def _forward_impl(self, x: torch.Tensor) -> torch.Tensor:
         x_heads = x.view(-1, self.num_heads, self.d_head)
 
@@ -2840,6 +2870,8 @@ class CoreMultiHeadMoE(nn.Module):
 
         if self.has_real_moe_heads:
             topk_probs, topk_indices = self._route(x_heads)
+            if self._dump_dir is not None:
+                self._maybe_dump_inputs(x_heads, topk_probs, topk_indices)
             out = self._flash_forward(x_heads, topk_probs, topk_indices)
         else:
             out = torch.zeros_like(x_heads)
