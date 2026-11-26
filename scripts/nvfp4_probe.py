@@ -890,6 +890,154 @@ def cmd_weights(args) -> dict:
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+#  impl: the model's own NVFP4 path (MAGI2_MOE_QUANT=nvfp4) on real weights
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def _build_moe(quant: str, heads: int, dev):
+    """A real CoreMultiHeadMoE in the requested storage mode ('nvfp4' | 'fp8' | 'bf16')."""
+    torch = T()
+    from inference.model.magi2_preview import CoreMultiHeadMoE, CoreMultiHeadMoEConfig
+
+    os.environ["MAGI2_MOE_QUANT"] = "nvfp4" if quant == "nvfp4" else ""
+    os.environ["MAGI2_MOE_FP8"] = "1" if quant == "fp8" else "0"
+    cfg = CoreMultiHeadMoEConfig(hidden_size=heads * 256, num_heads=heads, num_experts=256, top_k=6,
+                                 expert_intermediate_size=1280, num_layers=40, params_dtype=torch.bfloat16,
+                                 score_func="sigmoid", route_norm=True, route_scale=4.9)
+    m = CoreMultiHeadMoE(cfg)
+    assert m.nvfp4_experts == (quant == "nvfp4") and m.fp8_experts == (quant == "fp8")
+    return m.to(dev).requires_grad_(False)
+
+
+def cmd_impl(args) -> dict:
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    torch = T()
+    from safetensors import safe_open
+
+    from inference.flash_mh_moe import flash_mh_moe_fwd, flash_mh_moe_global_sort
+    from inference.flash_mh_moe.nvfp4 import file_layout_from_device, nvfp4_dequant_reference
+
+    dev = torch.device("cuda")
+    wmap = json.load(open(os.path.join(args.ckpt, "model.safetensors.index.json")))["weight_map"]
+    H = 12
+    res = {"layers": {}, "torch": torch.__version__, "gpu": torch.cuda.get_device_name(0)}
+    for layer in [int(v) for v in args.layers.split(",")]:
+        t0 = time.time()
+        pre = f"block.layers.{layer}.mlp.moe_mlp."
+        W, small = {}, {}
+        for name in EXPERT_NAMES + ("gate", "router.expert_bias_ema"):
+            with safe_open(os.path.join(args.ckpt, wmap[pre + name]), framework="pt") as h:
+                (W if name in EXPERT_NAMES else small)[name] = h.get_tensor(pre + name).to(dev)
+        E = W["W_gate"].shape[0]
+        L = {"checks": {}, "moe_output": {}, "timing_1536": {}}
+        mods = {}
+        for quant in ("nvfp4", "fp8"):
+            m = _build_moe(quant, H, dev)
+            m.gate.copy_(small["gate"])
+            m.router.expert_bias.copy_(small["router.expert_bias_ema"])
+            torch.cuda.synchronize()
+            t1 = time.perf_counter()
+            for name in EXPERT_NAMES:
+                m.load_expert_weight_(name, W[name])
+            torch.cuda.synchronize()
+            L[f"load_expert_weight_seconds_3_tensors_3072_experts_{quant}"] = time.perf_counter() - t1
+            mods[quant] = m
+        m = mods["nvfp4"]
+        # 1. codes/scales held by the model == this script's comfy-compatible quantiser (per-expert scale)
+        # 2. _expert_weight == round_bf16(fp32 reference), bit for bit
+        ok_codes = ok_bs = ok_scale = ok_deq = ok_ref2 = True
+        werr = {}
+        for name in EXPERT_NAMES:
+            w = W[name]
+            deq = m._expert_weight(name)
+            assert deq.dtype == torch.bfloat16 and deq.shape == w.shape and deq.is_contiguous()
+            ok_ref2 &= bool(torch.equal(deq, nvfp4_dequant_reference(getattr(m, name), getattr(m, name + "_bscale"), getattr(m, name + "_scale"))))
+            f_codes, f_bs = file_layout_from_device(getattr(m, name), getattr(m, name + "_bscale"))
+            num = torch.zeros((), dtype=torch.float64, device=dev)
+            for e0 in range(0, E, args.chunk):
+                x = w[e0 : e0 + args.chunk].float().transpose(1, 2).contiguous()
+                n, rows, cols = x.shape
+                xb = x.view(n, rows, cols // BLOCK, BLOCK)
+                s = default_scale(xb.abs().amax(dim=(1, 2, 3))).reshape(n, 1, 1)
+                bcode = nvfp4_amax_block_codes(xb, s)
+                codes = nvfp4_codes(xb, s, bcode)
+                ok_codes &= bool(torch.equal(pack_nibbles(codes.view(n, rows, cols)), f_codes[e0 : e0 + args.chunk]))
+                ok_bs &= all(bool(torch.equal(swizzle_block_scales(bcode[i].to(torch.uint8)), f_bs[e0 + i])) for i in range(0, n, 37))
+                ok_scale &= bool(torch.equal(s.reshape(n), getattr(m, name + "_scale")[e0 : e0 + args.chunk]))
+                ref = nvfp4_values(codes, s, bcode).view(n, rows, cols).to(torch.bfloat16).transpose(1, 2)
+                ok_deq &= bool(torch.equal(ref, deq[e0 : e0 + args.chunk]))
+                num += (deq[e0 : e0 + args.chunk].double() - w[e0 : e0 + args.chunk].double()).square_().sum()
+            werr[name] = float((num / w.double().square().sum()).sqrt())
+            del deq
+        L["checks"] = {"codes_equal_probe_quantiser": ok_codes, "block_scales_equal_probe_quantiser_tiled": ok_bs,
+                       "scales_equal": ok_scale, "expert_weight_bit_exact_vs_probe_fp32_then_cast": ok_deq,
+                       "expert_weight_bit_exact_vs_module_reference": ok_ref2}
+        L["weight_rel_fro_nvfp4"] = werr
+
+        # 3. release / restore / reload round trip
+        before = {n: m._expert_weight(n) for n in EXPERT_NAMES}
+        alloc0 = torch.cuda.memory_allocated()
+        freed = m.release_expert_storage_()
+        released = m.expert_storage_released()
+        alloc1 = torch.cuda.memory_allocated()
+        m.restore_expert_storage_()
+        for name in EXPERT_NAMES:
+            m.load_expert_weight_(name, W[name])
+        L["checks"]["release_restore_reload_identical"] = bool(released and all(torch.equal(before[n], m._expert_weight(n)) for n in EXPERT_NAMES))
+        L["release_freed_gib"] = freed / 2**30
+        L["release_allocated_drop_gib"] = (alloc0 - alloc1) / 2**30
+        del before
+
+        # 4. MoE output: same synthetic scenarios (same seed, same draws) as `weights`
+        gen = torch.Generator(device=dev).manual_seed(args.seed + layer)
+        x = torch.randn(args.tokens, H, 256, device=dev, generator=gen).to(torch.bfloat16)
+        torch.randn(args.tokens, H * 256, device=dev, generator=gen)  # the `splitlin` draw of `weights`
+        tp, ti = m._route(x)
+        sc = {"real_router": flash_mh_moe_global_sort(topk_probs=tp, topk_indices=ti, num_experts=256)}
+        ti_r = torch.rand(ti.shape[0], ti.shape[1], 256, device=dev, generator=gen).topk(6, dim=-1).indices.to(ti.dtype)
+        perm = torch.argsort(torch.rand(tp.shape, device=dev, generator=gen), dim=-1)
+        sc["random_top6"] = flash_mh_moe_global_sort(topk_probs=torch.gather(tp, -1, perm), topk_indices=ti_r, num_experts=256)
+        for r, (gid, pr, eo) in sc.items():
+            y_ref = _moe_reference(x, gid, pr, eo, 256, W)
+            out = {}
+            for quant in ("fp8", "nvfp4"):
+                wq = {n: mods[quant]._expert_weight(n) for n in EXPERT_NAMES}
+                out[f"{quant}_vs_bf16__fp32_reference_maths"] = _rel(_moe_reference(x, gid, pr, eo, 256, wq), y_ref)
+                y_k = flash_mh_moe_fwd(x=x, gather_ids=gid, probs=pr, expert_offsets=eo, **wq).float()
+                out[f"{quant}_triton_kernel_vs_bf16_fp32_reference"] = _rel(y_k, y_ref)
+                del wq
+            y_k = flash_mh_moe_fwd(x=x, gather_ids=gid, probs=pr, expert_offsets=eo, **W).float()
+            out["bf16_triton_kernel_vs_bf16_fp32_reference"] = _rel(y_k, y_ref)
+            L["moe_output"][r] = out
+        del mods, m, x
+
+        # 5. conversion time at one GPU's share (1536 experts), both modes
+        for quant in ("fp8", "nvfp4"):
+            m6 = _build_moe(quant, 6, dev)
+            torch.cuda.synchronize()
+            t1 = time.perf_counter()
+            for name in EXPERT_NAMES:
+                m6.load_expert_weight_(name, W[name][:1536])
+            torch.cuda.synchronize()
+            L["timing_1536"][f"{quant}_load_expert_weight_seconds_3_tensors"] = time.perf_counter() - t1
+            for name in EXPERT_NAMES:
+                L["timing_1536"][f"{quant}_{name}"] = _time_gpu(lambda: m6._expert_weight(name), calls=args.calls)
+            stored = sum(t.numel() * t.element_size() for t in m6._expert_storage_tensors())
+            stored += sum(getattr(m6, n + "_scale").numel() * 4 for n in EXPERT_NAMES)
+            L["timing_1536"][f"{quant}_stored_bytes_3_tensors"] = stored
+            del m6
+        L["seconds"] = time.time() - t0
+        res["layers"][str(layer)] = L
+        print(f"== layer {layer}: {json.dumps(L)}", flush=True)
+        del W
+        torch.cuda.empty_cache()
+    res["all_checks_pass"] = all(all(L["checks"].values()) for L in res["layers"].values())
+    print("ALL CHECKS PASS:", res["all_checks_pass"])
+    return res
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 #  size
 # ═══════════════════════════════════════════════════════════════════════════
 
@@ -1273,6 +1421,13 @@ def main(argv=None) -> int:
     p.add_argument("--keep-every", type=int, default=1, help="keep every n-th expert's error in the JSON")
     p.add_argument("--sensitivity-variant", default="nvfp4_expert_mse", help="variant for the one-tensor-at-a-time MoE test")
     p.add_argument("--bf16-feed", action="store_true", help="also evaluate nvfp4_expert_mse rounded to bf16")
+    p = common(sub.add_parser("impl"))
+    p.add_argument("--ckpt", required=True)
+    p.add_argument("--layers", default="19")
+    p.add_argument("--chunk", type=int, default=128)
+    p.add_argument("--tokens", type=int, default=4096)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--calls", type=int, default=10)
     p = common(sub.add_parser("size"))
     p.add_argument("--anatomy", required=True)
     p = common(sub.add_parser("dequant"))
@@ -1288,7 +1443,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     result = {"anatomy": cmd_anatomy, "crosscheck": cmd_crosscheck, "weights": cmd_weights, "size": cmd_size,
-              "dequant": cmd_dequant, "caps": cmd_caps, "pr24check": cmd_pr24check}[args.cmd](args)
+              "dequant": cmd_dequant, "caps": cmd_caps, "pr24check": cmd_pr24check, "impl": cmd_impl}[args.cmd](args)
     result["argv"] = sys.argv[1:]
     if args.json:
         Path(args.json).parent.mkdir(parents=True, exist_ok=True)
