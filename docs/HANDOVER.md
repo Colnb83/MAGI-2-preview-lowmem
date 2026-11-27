@@ -197,8 +197,10 @@ differences between any two runs are expected.
   background motion, and in one clip the subject stopped lip-syncing; not established whether
   that is the setting or the seed. Default stays 0. Clips: `clips/coffee_seed4[34]_*.mp4`.
 - **Saturation** is closed: it was the style of the earlier prompts, not a fault.
-- **Adapter training** was started and parked: `notes/TRAINING_STATUS.md`,
-  `notes/FINETUNE_SCOPE.md`, branch `feat/train` (not merged).
+- **Adapter (LoRA) training** works on one card and a 6,000-step run on the Wednesday data
+  was started on 27 Nov; whether it learns the character or voice is not known yet. State,
+  measurements and the resume command: `notes/TRAINING_STATUS.md`. The stock ComfyUI LoRA
+  loader works on the MAGI-2 model (non-expert weights only).
 - **`friend-kit/`** is a standalone script that rebuilds the two ComfyUI model files from the
   original release and uploads them to `colinb83/MAGI-2-preview-NVFP4`. Tested locally with
   upload disabled (6 min 19 s, 1.42 GiB of GPU memory). It contains a write key in plain
