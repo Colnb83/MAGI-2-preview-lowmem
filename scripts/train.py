@@ -49,7 +49,9 @@ def sample_sigma(kind: str, shift: float) -> float:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--cache", required=True)
+    ap.add_argument("--cache", required=True, nargs="+", help="one or more directories of samples from train_precompute.py")
+    ap.add_argument("--schedule", default="", help="phases as kind:steps, e.g. video:600,image:200,video:600 "
+                    "(kinds: video = clips, image = stills, mixed = both). Overrides --steps.")
     ap.add_argument("--out", required=True)
     ap.add_argument("--config", default="configs/local/1gpu_preview.json")
     ap.add_argument("--size", default="", help="only samples of this WxH (default: all sizes in the cache)")
@@ -84,11 +86,36 @@ def main():
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     os.makedirs(args.out, exist_ok=True)
-    files = sorted(glob.glob(os.path.join(args.cache, f"*_{args.size}.pt" if args.size else "*.pt")))
+    files = sorted(f for c in args.cache for f in glob.glob(os.path.join(c, f"*_{args.size}.pt" if args.size else "*.pt")))
     if not files:
         sys.exit(f"no samples in {args.cache}" + (f" of size {args.size}" if args.size else ""))
     samples = [torch.load(f, map_location="cpu") for f in files]
-    print(f"[train] {len(samples)} samples: " + ", ".join(sorted({'%dx%d' % tuple(s['size']) for s in samples})), flush=True)
+    pools = {"mixed": samples,
+             "image": [s for s in samples if s["video"].shape[1] == 1],
+             "video": [s for s in samples if s["video"].shape[1] > 1]}
+    print(f"[train] {len(samples)} samples ({len(pools['video'])} clips, {len(pools['image'])} stills): "
+          + ", ".join(sorted({'%dx%d' % tuple(s['size']) for s in samples})), flush=True)
+    # Phases: which pool each optimizer step draws from.
+    phases = []
+    if args.schedule:
+        for part in args.schedule.split(","):
+            kind, _, n = part.strip().partition(":")
+            if kind not in pools or not n.isdigit():
+                sys.exit(f"bad --schedule entry {part!r}: use kind:steps with kind in video, image, mixed")
+            if not pools[kind]:
+                sys.exit(f"--schedule asks for '{kind}' samples but the cache has none")
+            phases.append((kind, int(n)))
+        args.steps = sum(n for _, n in phases)
+    else:
+        phases = [("mixed", args.steps)]
+    bounds, total = [], 0
+    for kind, n in phases:
+        total += n
+        bounds.append((total, kind))
+    print("[train] schedule: " + " -> ".join(f"{k} x{n}" for k, n in phases) + f" = {args.steps} steps", flush=True)
+
+    def pool_for(step):
+        return pools[next(kind for end, kind in bounds if step < end)]
 
     torch.cuda.set_device(0)
     dev = torch.device("cuda:0")
@@ -135,7 +162,8 @@ def main():
           f"{torch.cuda.memory_allocated() / 2**30:.2f} GiB allocated", flush=True)
 
     meta = {"rank": args.rank, "alpha": args.rank if args.alpha is None else args.alpha, "lora": args.lora, "native": native_groups,
-            "shift": args.shift, "sigma": args.sigma, "dropout": args.dropout, "samples": len(samples), "base": "magi-2-preview nvfp4"}
+            "shift": args.shift, "sigma": args.sigma, "dropout": args.dropout, "samples": len(samples), "schedule": args.schedule or "mixed",
+            "base": "magi-2-preview nvfp4"}
 
     def save(step: int, name: str):
         path = os.path.join(args.out, name)
@@ -154,12 +182,12 @@ def main():
         step_v = step_a = 0.0
         n_audio = 0
         for _ in range(args.accum):
-            s = random.choice(samples)
+            s = random.choice(pool_for(step))
             video0 = s["video"].unsqueeze(0).to(dev)
             audio0 = s["audio"].unsqueeze(0).to(dev)
             context = empty if random.random() < args.dropout else s["text"].unsqueeze(0).to(dev)
             sigma = torch.tensor(sample_sigma(args.sigma, args.shift))
-            has_audio = bool(s.get("has_audio", True))
+            has_audio = bool(s.get("has_audio", True)) and s["audio"].shape[0] > 0
             loss, vm, am = flow_matching_loss(model, proxy, video0, audio0, context, sigma,
                                               audio_weight=args.audio_weight if has_audio else 0.0)
             (loss / args.accum).backward()
@@ -180,7 +208,8 @@ def main():
         if (step + 1) % args.log_every == 0 or step == start_step:
             dt = (time.time() - t_last) / n_last
             t_last, n_last = time.time(), 0
-            print(f"[train] step {step + 1}/{args.steps} video mse {step_v:.4f} (ema {ema_v:.4f}) audio mse "
+            kind_now = next(kind for end, kind in bounds if step < end)
+            print(f"[train] step {step + 1}/{args.steps} [{kind_now}] video mse {step_v:.4f} (ema {ema_v:.4f}) audio mse "
                   f"{(step_a / n_audio) if n_audio else float('nan'):.4f} (ema {ema_a if ema_a is not None else float('nan'):.4f}) "
                   f"grad {float(grad_norm):.3e} lr {optimizer.param_groups[0]['lr']:.2e} {dt:.1f} s/step "
                   f"peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB", flush=True)

@@ -5,18 +5,23 @@
 
     python scripts/train_precompute.py --data <dir> --out <dir> [--size 448x256] [--size 896x512]
 
-``<dir>`` holds pairs ``name.mp4`` (or .mov/.mkv/.webm, with or without sound) and
-``name.json`` / ``name.txt`` (the caption: MAGI-2's structured JSON, or plain text).
-A clip longer than 10 s is cut to its first 10 s (``--start`` seconds in); a shorter
-one is rejected, because the model works on 10 s clips.
+``<dir>`` holds pairs ``name.<media>`` and ``name.json`` / ``name.txt`` (the caption:
+MAGI-2's structured JSON, or plain text). Media can be
+
+* a video (.mp4/.mov/.mkv/.webm/.avi), with or without sound. Up to 10 s is used
+  (``--start`` seconds in). A shorter clip is used at its own length: the frame count
+  is rounded down to 4k+1 at 12.5 fps (at least 5 frames, 0.4 s) and the audio is cut
+  to the same span, 2 audio latents per frame;
+* a still image (.png/.jpg/.jpeg/.webp): one frame, no audio. It teaches appearance only.
 
 For every clip and size one file ``<out>/<name>_<W>x<H>.pt`` is written with
 
-* ``video``  ``[48, 32, H/16, W/16]`` fp32: Wan2.2 VAE latent of 125 frames at 12.5 fps,
-  normalised (the space the denoiser works in);
-* ``audio``  ``[250, 64]`` fp32: Stable Audio Open latent of the waveform stretched by
-  512/441 (the inverse of the stretch the pipeline applies after decoding), or zeros
-  with ``has_audio = False`` when the clip is silent or has no audio stream;
+* ``video``  ``[48, T, H/16, W/16]`` fp32: Wan2.2 VAE latent at 12.5 fps, normalised (the
+  space the denoiser works in); T = 32 for 10 s, 1 for a still;
+* ``audio``  ``[L, 64]`` fp32: Stable Audio Open latent of the waveform stretched by
+  512/441 (the inverse of the stretch the pipeline applies after decoding), L = 250 for
+  10 s; zeros with ``has_audio = False`` when the clip is silent or has no audio stream,
+  and ``[0, 64]`` for a still;
 * ``text``   ``[tokens, 5120]`` bf16: Qwen3.5 features, hidden_states[-3], as at inference;
 * ``caption``, ``source``, ``size`` and the conventions used.
 
@@ -43,6 +48,7 @@ FRAMES = 125
 SAMPLE_RATE = 44100
 AUDIO_LATENTS = 250
 VIDEO_EXT = (".mp4", ".mov", ".mkv", ".webm", ".avi")
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp")
 
 
 def probe(path):
@@ -55,36 +61,45 @@ def probe(path):
     return float(info["format"]["duration"]), "audio" in kinds
 
 
-def read_video(path, width, height, start):
-    """125 RGB frames at 12.5 fps, scaled to cover width x height then centre-cropped."""
-    vf = f"fps={VIDEO_FPS},scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{height}"
-    cmd = ["ffmpeg", "-v", "error", "-ss", str(start), "-t", str(SECONDS + 0.5), "-i", path, "-an", "-vf", vf,
-           "-frames:v", str(FRAMES), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+def usable_frames(duration, start):
+    """Frames to use at 12.5 fps: 4k+1, at most 125."""
+    available = int((duration - start) * VIDEO_FPS + 1e-6)
+    return min(FRAMES, (available - 1) // 4 * 4 + 1) if available >= 1 else 0
+
+
+def read_video(path, width, height, start, frames_wanted, still=False):
+    """RGB frames at 12.5 fps (or the one image), scaled to cover width x height then centre-cropped."""
+    scale = f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{height}"
+    if still:
+        cmd = ["ffmpeg", "-v", "error", "-i", path, "-vf", scale, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    else:
+        cmd = ["ffmpeg", "-v", "error", "-ss", str(start), "-t", str(SECONDS + 0.5), "-i", path, "-an", "-vf", f"fps={VIDEO_FPS}," + scale,
+               "-frames:v", str(frames_wanted), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     raw = subprocess.run(cmd, capture_output=True, check=True).stdout
     frames = np.frombuffer(raw, dtype=np.uint8).reshape(-1, height, width, 3)
-    if frames.shape[0] < FRAMES:
-        raise ValueError(f"only {frames.shape[0]} frames at {VIDEO_FPS} fps; need {FRAMES}")
-    video = torch.from_numpy(frames[:FRAMES].copy()).permute(3, 0, 1, 2).float() / 127.5 - 1.0  # [3, T, H, W]
+    if frames.shape[0] < frames_wanted:
+        raise ValueError(f"only {frames.shape[0]} frames at {VIDEO_FPS} fps; expected {frames_wanted}")
+    video = torch.from_numpy(frames[:frames_wanted].copy()).permute(3, 0, 1, 2).float() / 127.5 - 1.0  # [3, T, H, W]
     return video.unsqueeze(0)
 
 
-def read_audio(path, start):
-    cmd = ["ffmpeg", "-v", "error", "-ss", str(start), "-t", str(SECONDS), "-i", path, "-vn", "-ac", "2", "-ar", str(SAMPLE_RATE),
+def read_audio(path, start, seconds):
+    cmd = ["ffmpeg", "-v", "error", "-ss", str(start), "-t", str(seconds), "-i", path, "-vn", "-ac", "2", "-ar", str(SAMPLE_RATE),
            "-f", "f32le", "-"]
     raw = subprocess.run(cmd, capture_output=True, check=True).stdout
     wave = np.frombuffer(raw, dtype=np.float32).reshape(-1, 2)
-    target = int(SECONDS * SAMPLE_RATE)
+    target = int(round(seconds * SAMPLE_RATE))
     if wave.shape[0] < target:
         wave = np.concatenate([wave, np.zeros((target - wave.shape[0], 2), dtype=np.float32)])
     return wave[:target]
 
 
-def stretch_for_encoder(wave):
+def stretch_for_encoder(wave, latents):
     """The pipeline decodes 250 latents to 512,000 samples and resamples them to 441,000
-    (10 s at 44.1 kHz). Training goes the other way: 441,000 -> 512,000, then encode."""
+    (10 s at 44.1 kHz). Training goes the other way: stretch by 512/441, then encode."""
     from scipy.signal import resample
 
-    return resample(wave, AUDIO_LATENTS * 2048, axis=0).astype(np.float32)
+    return resample(wave, latents * 2048, axis=0).astype(np.float32)
 
 
 def main():
@@ -107,7 +122,7 @@ def main():
     clips = []
     for name in sorted(os.listdir(args.data)):
         stem, ext = os.path.splitext(name)
-        if ext.lower() not in VIDEO_EXT:
+        if ext.lower() not in VIDEO_EXT + IMAGE_EXT:
             continue
         caption = next((os.path.join(args.data, stem + e) for e in (".json", ".txt") if os.path.isfile(os.path.join(args.data, stem + e))), None)
         if caption is None:
@@ -135,23 +150,30 @@ def main():
             continue
         try:
             t0 = time.time()
-            duration, has_stream = probe(path)
-            if duration + 0.05 < args.start + SECONDS:
-                raise ValueError(f"clip is {duration:.2f} s; need {SECONDS:.0f} s from {args.start:.1f} s")
+            still = os.path.splitext(path)[1].lower() in IMAGE_EXT
             caption = open(caption_path, encoding="utf-8").read().strip()
             if not caption:
                 raise ValueError("caption file is empty")
-
-            wave = read_audio(path, args.start) if has_stream else np.zeros((int(SECONDS * SAMPLE_RATE), 2), dtype=np.float32)
-            rms = float(np.sqrt(np.mean(wave**2)))
-            has_audio = bool(has_stream and rms > 1e-5)
-            if has_audio:
-                stretched = torch.from_numpy(stretch_for_encoder(wave)).T.unsqueeze(0).to(audio_vae.device)  # [1, 2, 512000]
-                audio = audio_vae.encode(stretched).squeeze(0).T.float().cpu()  # [L, 64]
-                if audio.shape[0] != AUDIO_LATENTS:
-                    raise ValueError(f"audio encoder returned {audio.shape[0]} latents, expected {AUDIO_LATENTS}")
+            if still:
+                n_frames, n_audio, has_audio, rms = 1, 0, False, 0.0
+                audio = torch.zeros(0, 64)
             else:
-                audio = torch.zeros(AUDIO_LATENTS, 64)
+                duration, has_stream = probe(path)
+                n_frames = usable_frames(duration, args.start)
+                if n_frames < 5:
+                    raise ValueError(f"clip is {duration:.2f} s; need at least 0.4 s from {args.start:.1f} s")
+                n_audio = 2 * n_frames  # 250 latents for 125 frames
+                seconds = n_frames / VIDEO_FPS
+                wave = read_audio(path, args.start, seconds) if has_stream else np.zeros((int(round(seconds * SAMPLE_RATE)), 2), dtype=np.float32)
+                rms = float(np.sqrt(np.mean(wave**2)))
+                has_audio = bool(has_stream and rms > 1e-5)
+                if has_audio:
+                    stretched = torch.from_numpy(stretch_for_encoder(wave, n_audio)).T.unsqueeze(0).to(audio_vae.device)
+                    audio = audio_vae.encode(stretched).squeeze(0).T.float().cpu()  # [L, 64]
+                    if audio.shape[0] != n_audio:
+                        raise ValueError(f"audio encoder returned {audio.shape[0]} latents, expected {n_audio}")
+                else:
+                    audio = torch.zeros(n_audio, 64)
 
             if text_encoder is None:
                 tl = time.time()
@@ -161,21 +183,22 @@ def main():
             text = text_encoder.encode(caption).squeeze(0).to(torch.bfloat16).cpu().clone()
 
             for w, h in todo:
-                video = read_video(path, w, h, args.start).to(args.device)
+                video = read_video(path, w, h, args.start, n_frames, still=still).to(args.device)
                 with torch.no_grad():
                     latent = vae.encode(video).squeeze(0).float().cpu()
-                if tuple(latent.shape) != (48, 32, h // 16, w // 16):
-                    raise ValueError(f"video latent {tuple(latent.shape)}, expected (48, 32, {h // 16}, {w // 16})")
+                expect = (48, (n_frames - 1) // 4 + 1, h // 16, w // 16)
+                if tuple(latent.shape) != expect:
+                    raise ValueError(f"video latent {tuple(latent.shape)}, expected {expect}")
                 torch.save(
                     {"video": latent, "audio": audio, "has_audio": has_audio, "text": text, "caption": caption,
-                     "source": os.path.basename(path), "size": (w, h), "audio_rms": rms,
+                     "source": os.path.basename(path), "size": (w, h), "audio_rms": rms, "frames": n_frames, "still": still,
                      "conventions": {"video_fps": VIDEO_FPS, "frames": FRAMES, "audio_stretch": "512/441", "text_layer": "hidden_states[-3]",
                                      "video_space": "wan2.2 normalised"}},
                     os.path.join(args.out, f"{stem}_{w}x{h}.pt"),
                 )
                 del video
             done += 1
-            print(f"[data] {stem}: text {tuple(text.shape)} audio rms {rms:.4f} has_audio={has_audio} sizes {todo} in {time.time() - t0:.1f}s", flush=True)
+            print(f"[data] {stem}: {'still' if still else f'{n_frames} frames'} text {tuple(text.shape)} audio {tuple(audio.shape)} rms {rms:.4f} has_audio={has_audio} sizes {todo} in {time.time() - t0:.1f}s", flush=True)
         except Exception as exc:  # noqa: BLE001 - one bad clip must not stop the batch
             failed += 1
             print(f"[data] FAILED {stem}: {type(exc).__name__}: {exc}", flush=True)

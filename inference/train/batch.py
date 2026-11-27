@@ -62,5 +62,8 @@ def flow_matching_loss(model, data_proxy, video0, audio0, context, sigma, noise_
     audio_t = (1 - s) * audio0 + s * noise_audio
     pred_video, pred_audio = predict_velocity(model, data_proxy, video_t, audio_t, context, s)
     video_mse = torch.mean((pred_video - (noise_video - video0)) ** 2)
+    if audio0.numel() == 0 or audio_weight == 0:
+        # A still, or a clip without sound: nothing to learn from the audio tokens.
+        return video_mse, video_mse.detach(), torch.full((), float("nan"), device=video_mse.device)
     audio_mse = torch.mean((pred_audio - (noise_audio - audio0)) ** 2)
     return video_mse + audio_weight * audio_mse, video_mse.detach(), audio_mse.detach()

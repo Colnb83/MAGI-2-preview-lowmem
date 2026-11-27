@@ -43,7 +43,7 @@ LIMIT = 7.0
 
 def _bucket_budget() -> int:
     """Elements of the widest intermediate (pairs x expert width) per bucket."""
-    return int(float(os.environ.get("MAGI2_MOE_BWD_BUCKET_GIB", "1.0")) * 2**30 / 4)
+    return int(float(os.environ.get("MAGI2_MOE_BWD_BUCKET_GIB", "0.02")) * 2**30 / 4)
 
 
 def _buckets(sizes: torch.Tensor, width: int):
