@@ -112,6 +112,8 @@ def main():
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--text-device", default="cpu")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--audio-latent", default="sample", choices=["sample", "mean"],
+                    help="audio VAE posterior: a sample (what the VAE's own encode returns) or its mean")
     args = ap.parse_args()
     sizes = [tuple(int(v) for v in s.lower().split("x")) for s in (args.size or ["448x256"])]
     for w, h in sizes:
@@ -169,7 +171,13 @@ def main():
                 has_audio = bool(has_stream and rms > 1e-5)
                 if has_audio:
                     stretched = torch.from_numpy(stretch_for_encoder(wave, n_audio)).T.unsqueeze(0).to(audio_vae.device)
-                    audio = audio_vae.encode(stretched).squeeze(0).T.float().cpu()  # [L, 64]
+                    if args.audio_latent == "mean":
+                        with torch.no_grad():
+                            pre = audio_vae.vae_model.encode(stretched, skip_bottleneck=True)
+                        mean = pre.chunk(2, dim=1)[0]
+                        audio = ((mean - audio_vae.rescale_mean) / audio_vae.rescale_std).squeeze(0).T.float().cpu()
+                    else:
+                        audio = audio_vae.encode(stretched).squeeze(0).T.float().cpu()  # [L, 64]
                     if audio.shape[0] != n_audio:
                         raise ValueError(f"audio encoder returned {audio.shape[0]} latents, expected {n_audio}")
                 else:

@@ -71,6 +71,15 @@ def main():
                 for label, ctx in (("own", own), ("other", other), ("none", empty)):
                     pv, pa = predict_velocity(model, proxy, vt, at, ctx, st)
                     row[label] = (float(torch.mean((pv - (nv - video0)) ** 2)), float(torch.mean((pa - (na - audio0)) ** 2)))
+            # Ablations with the sample's own caption: the audio reversed in time, and
+            # rolled by half its length. If audio and video are aligned the way the model
+            # expects, both should be clearly worse than "own".
+            if audio0.shape[1] > 1:
+                with torch.no_grad():
+                    for label, a_alt in (("a-rev", audio0.flip(1)), ("a-roll", audio0.roll(audio0.shape[1] // 2, 1))):
+                        at_alt = (1 - st) * a_alt + st * na
+                        pv, pa = predict_velocity(model, proxy, vt, at_alt, own, st)
+                        row[label] = (float(torch.mean((pv - (nv - video0)) ** 2)), float(torch.mean((pa - (na - a_alt)) ** 2)))
             zero = (float(torch.mean((nv - video0) ** 2)), float(torch.mean((na - audio0) ** 2)))
             print(f"[probe]   sigma {sigma:.2f}  video mse: own {row['own'][0]:.4f} other {row['other'][0]:.4f} none {row['none'][0]:.4f} zero-pred {zero[0]:.4f}"
                   f"  | audio mse: own {row['own'][1]:.4f} other {row['other'][1]:.4f} none {row['none'][1]:.4f} zero-pred {zero[1]:.4f}", flush=True)
