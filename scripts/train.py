@@ -71,7 +71,8 @@ def main():
     ap.add_argument("--sigma", default="uniform", choices=["uniform", "logit_normal"])
     ap.add_argument("--shift", type=float, default=7.0)
     ap.add_argument("--audio-weight", type=float, default=1.0)
-    ap.add_argument("--save-every", type=int, default=250)
+    ap.add_argument("--save-every", type=int, default=250, help="numbered adapter checkpoints")
+    ap.add_argument("--last-every", type=int, default=50, help="adapter_last + optimizer state, for resuming after an interruption")
     ap.add_argument("--log-every", type=int, default=10)
     ap.add_argument("--resume", default="")
     ap.add_argument("--seed", type=int, default=0)
@@ -165,10 +166,26 @@ def main():
             "shift": args.shift, "sigma": args.sigma, "dropout": args.dropout, "samples": len(samples), "schedule": args.schedule or "mixed",
             "base": "magi-2-preview nvfp4"}
 
+    state_path = os.path.join(args.out, "train_state.pt")
+    if args.resume and os.path.isfile(state_path):
+        # Optimizer moments and RNG, so a resumed run continues instead of restarting cold.
+        state = torch.load(state_path, map_location="cpu")
+        if int(state.get("step", -1)) == start_step:
+            optimizer.load_state_dict(state["optimizer"])
+            random.setstate(state["python_rng"])
+            torch.set_rng_state(state["torch_rng"])
+            print(f"[train] optimizer state restored from {state_path}", flush=True)
+        else:
+            print(f"[train] {state_path} is for step {state.get('step')}, not {start_step}: optimizer starts fresh", flush=True)
+
     def save(step: int, name: str):
         path = os.path.join(args.out, name)
         lora.save_adapter(path + ".tmp", adapters, native, {**meta, "step": step})
         os.replace(path + ".tmp", path)
+        if name == "adapter_last.safetensors":
+            torch.save({"step": step, "optimizer": optimizer.state_dict(), "python_rng": random.getstate(),
+                        "torch_rng": torch.get_rng_state()}, state_path + ".tmp")
+            os.replace(state_path + ".tmp", state_path)
 
     empty = torch.zeros(1, 0, 5120, dtype=torch.bfloat16, device=dev)
     ema_v = ema_a = None
@@ -215,6 +232,7 @@ def main():
                   f"peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB", flush=True)
         if (step + 1) % args.save_every == 0:
             save(step + 1, f"adapter_{step + 1:06d}.safetensors")
+        if (step + 1) % args.last_every == 0 or (step + 1) % args.save_every == 0:
             save(step + 1, "adapter_last.safetensors")
     save(args.steps, "adapter_last.safetensors")
     print(f"[train] finished {args.steps} steps -> {os.path.join(args.out, 'adapter_last.safetensors')}", flush=True)
