@@ -3,9 +3,12 @@
 """Minimal logging helpers for MAGI-2 inference."""
 
 import os
+import resource
 
 import torch
 import torch.distributed as dist
+
+from .env import env_is_true
 
 
 def print_rank_0(message, *args, **kwargs):
@@ -22,4 +25,15 @@ def print_mem_info_rank_0(prefix: str = ""):
     """Print GPU memory stats on rank 0."""
     alloc = torch.cuda.memory_allocated() / (1024**3)
     reserved = torch.cuda.memory_reserved() / (1024**3)
-    print_rank_0(f"{prefix} GPU mem: {alloc:.1f}GB alloc, {reserved:.1f}GB reserved")
+    host = ""
+    if env_is_true("MAGI2_LOG_HOST_RSS"):
+        with open("/proc/self/status") as status:
+            rss_kb = next(line.split()[1] for line in status if line.startswith("VmRSS:"))
+        peak_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        host = f", {int(rss_kb) / 1024**2:.1f}GB host RSS (peak {peak_kb / 1024**2:.1f}GB)"
+    peak_alloc = torch.cuda.max_memory_allocated() / (1024**3)
+    peak_reserved = torch.cuda.max_memory_reserved() / (1024**3)
+    print_rank_0(
+        f"{prefix} GPU mem: {alloc:.1f}GB alloc, {reserved:.1f}GB reserved; "
+        f"peak {peak_alloc:.1f}GB alloc, {peak_reserved:.1f}GB reserved{host}"
+    )

@@ -16,6 +16,8 @@ import json
 import os
 import re
 import time
+import ctypes
+import gc
 from dataclasses import dataclass
 from typing import Literal, Optional
 
@@ -29,7 +31,7 @@ from inference.common.magi2_config import EvaluationConfig
 from inference.infra.distributed import psm
 from inference.model.turbo_vaed import TurboVAED, get_turbo_vaed
 from inference.model.vae2_2 import Wan2_2_VAE, get_vae2_2
-from inference.utils import print_mem_info_rank_0, print_rank_0
+from inference.utils import env_is_true, print_mem_info_rank_0, print_rank_0
 from inference.pipeline.audio_decoder import SAAudioFeatureExtractor, resample_audio_sinc
 
 
@@ -97,6 +99,24 @@ def resizepad(image: Image.Image, th: int, tw: int) -> Image.Image:
     return canvas
 
 
+def _trim_host_memory() -> None:
+    gc.collect()
+    try:
+        ctypes.CDLL(None).malloc_trim(0)
+    except (AttributeError, OSError):
+        pass
+
+
+def _refiner_32gb_mem(label: str) -> None:
+    print_rank_0(
+        f"[magi2 refiner 32gb] {label} "
+        f"alloc={torch.cuda.memory_allocated() / 2**30:.2f}GiB "
+        f"reserved={torch.cuda.memory_reserved() / 2**30:.2f}GiB "
+        f"peak_alloc={torch.cuda.max_memory_allocated() / 2**30:.2f}GiB "
+        f"peak_reserved={torch.cuda.max_memory_reserved() / 2**30:.2f}GiB"
+    )
+
+
 class Magi2InferenceEngine:
     def __init__(
         self,
@@ -118,7 +138,14 @@ class Magi2InferenceEngine:
         self._preview_mode = OffloadMode.resolve_from_env("magi2_preview", OffloadMode.ROUNDTRIP)
         self._refiner_mode = OffloadMode.resolve_from_env("magi2_refiner", OffloadMode.ROUNDTRIP)
         self._vae_mode = OffloadMode.resolve_from_env("vae", OffloadMode.GPU)
-        OffloadUtils.setup(self.model, self._preview_mode, self.device)
+        if env_is_true("MAGI2_MOE_CPU_OFFLOAD"):
+            if self._preview_mode != OffloadMode.GPU:
+                raise ValueError(
+                    "MAGI2_MOE_CPU_OFFLOAD=1 currently requires MAGI2_PREVIEW_OFFLOAD_MODE=gpu; "
+                    "use MAGI2_PREVIEW_RELEASE_EXPERTS=1 for the refiner"
+                )
+        else:
+            OffloadUtils.setup(self.model, self._preview_mode, self.device)
 
         self.data_proxy = Magi2DataProxy(config.data_proxy_config)
         self.vae_stride = config.vae_stride
@@ -401,6 +428,16 @@ class Magi2InferenceEngine:
             special_token = None
         return self.text_embedding_broadcaster.broadcast(special_token)
 
+    def _maybe_restore_preview_nonexpert(self) -> None:
+        if not hasattr(self.model, "_refiner32_nonexpert_state"):
+            return
+        from inference.infra.checkpoint.magi2_checkpointing import restore_preview_nonexpert_
+
+        restored = restore_preview_nonexpert_(self.model)
+        if restored:
+            torch.cuda.synchronize()
+            print_rank_0(f"[magi2] restored preview non-experts: {restored / 2**30:.1f} GiB/rank")
+
     def _maybe_reload_preview_experts(self) -> None:
         """Bring back preview experts released for the previous clip's refiner."""
         from inference.infra.checkpoint.magi2_checkpointing import reload_preview_experts_
@@ -410,6 +447,7 @@ class Magi2InferenceEngine:
             return
         t0 = time.time()
         if reload_preview_experts_(self.model, engine_config):
+            _trim_host_memory()
             torch.cuda.synchronize()
             print_rank_0(f"[magi2] reloaded preview experts in {time.time() - t0:.1f}s")
 
@@ -440,6 +478,7 @@ class Magi2InferenceEngine:
             )
 
         self._notify("text_encode")
+        self._maybe_restore_preview_nonexpert()
         OffloadUtils.maybe_load(self.model, self._preview_mode, self.device)
         self._maybe_reload_preview_experts()
 
@@ -465,7 +504,8 @@ class Magi2InferenceEngine:
             )
 
         if self._text_enc_mode == OffloadMode.ROUNDTRIP:
-            OffloadUtils.offload(self.model)
+            if not env_is_true("MAGI2_MOE_CPU_OFFLOAD"):
+                OffloadUtils.offload(self.model)
             torch.cuda.empty_cache()
 
         context = self.get_text_embedding(prompt)
@@ -478,7 +518,8 @@ class Magi2InferenceEngine:
 
         if self._text_enc_mode == OffloadMode.ROUNDTRIP:
             torch.cuda.empty_cache()
-            self.model.to(self.device)
+            if not env_is_true("MAGI2_MOE_CPU_OFFLOAD"):
+                self.model.to(self.device)
 
         latent = torch.randn(
             1,
@@ -534,6 +575,13 @@ class Magi2InferenceEngine:
         print_mem_info_rank_0("[magi2] before preview denoise")
         latent, latent_audio = self.sampler.sample(sampler_input)
         print_mem_info_rank_0("[magi2] after preview denoise")
+        if env_is_true("MAGI2_MOE_PREFETCH") or (os.environ.get("MAGI2_MOE_EXPERT_STORE") or "ram").lower() == "ssd":
+            from inference.flash_mh_moe.expert_prefetch import expert_prefetcher
+
+            print_rank_0(
+                f"[magi2] expert prefetch: {expert_prefetcher.hits} hits, "
+                f"{expert_prefetcher.misses} on-demand misses"
+            )
 
         cache_dir = os.environ.get("MAGI2_PREVIEW_CACHE_DIR")
         if cache_dir and psm.is_group_first_rank("cp"):
@@ -581,6 +629,18 @@ class Magi2InferenceEngine:
             torch.cuda.empty_cache()
             print_rank_0(f"[magi2] released preview experts for refiner: {freed / 2**30:.1f} GiB/rank")
             print_mem_info_rank_0("[magi2] after releasing preview experts")
+        if (
+            use_magi2_refiner
+            and os.environ.get("MAGI2_REFINER_32GB", "0") == "1"
+            and env_is_true("MAGI2_MOE_CPU_OFFLOAD")
+            and (os.environ.get("MAGI2_MOE_EXPERT_STORE") or "ram").lower() == "ram"
+        ):
+            from inference.infra.checkpoint.magi2_checkpointing import park_preview_nonexpert_
+
+            parked = park_preview_nonexpert_(self.model)
+            torch.cuda.empty_cache()
+            print_rank_0(f"[magi2] parked preview non-experts on CPU: {parked / 2**30:.1f} GiB/rank")
+            print_mem_info_rank_0("[magi2] after parking preview non-experts")
         if use_magi2_refiner:
             latent, _refiner_audio = self.evaluate_magi2_refiner_with_latent(
                 context=context,
@@ -614,9 +674,28 @@ class Magi2InferenceEngine:
             ref_video_feat=torch.empty_like(latent_video),
             ref_video_feat_len=torch.tensor([0]),
         )
+        reduce_32gb = os.environ.get("MAGI2_REFINER_32GB", "0") == "1"
+        if reduce_32gb:
+            _refiner_32gb_mem("before process_input")
         model_input = self.magi2_refiner_data_proxy.process_input(eval_input)
+        if reduce_32gb:
+            x = model_input[0]
+            if isinstance(x, torch.Tensor):
+                detail = (
+                    f"padded_input shape={tuple(x.shape)} dtype={x.dtype} "
+                    f"bytes={x.numel() * x.element_size()}"
+                )
+            else:
+                detail = f"direct_sources shapes={[tuple(s.shape) for s in x.sources]}"
+            print_rank_0(f"[magi2 refiner 32gb] {detail}")
+            _refiner_32gb_mem("after process_input")
         model_output = self.magi2_refiner(*model_input)
+        if reduce_32gb:
+            _refiner_32gb_mem("after forward")
+            del x, model_input
         x_video, x_audio = self.magi2_refiner_data_proxy.process_output(model_output)
+        if reduce_32gb:
+            _refiner_32gb_mem("after process_output")
         return x_video, x_audio
 
     @torch.inference_mode()
@@ -631,6 +710,10 @@ class Magi2InferenceEngine:
         magi2_refiner_num_inference_steps: int,
     ) -> torch.Tensor:
         assert self.magi2_refiner is not None
+        reduce_32gb = os.environ.get("MAGI2_REFINER_32GB", "0") == "1"
+        if reduce_32gb:
+            torch.cuda.reset_peak_memory_stats()
+            _refiner_32gb_mem("refiner scope start")
 
         refiner_latent_height = (
             refiner_height // self.config.magi2_refiner_vae_stride[1] // self.config.magi2_refiner_patch_size[1]
@@ -702,7 +785,10 @@ class Magi2InferenceEngine:
         audio_cfg = self.config.magi2_refiner_audio_txt_guidance_scale
 
         OffloadUtils.maybe_load(self.magi2_refiner, self._refiner_mode, self.device)
-        torch.cuda.reset_peak_memory_stats()
+        if reduce_32gb:
+            _refiner_32gb_mem("after refiner load")
+        else:
+            torch.cuda.reset_peak_memory_stats()
         print_mem_info_rank_0("[magi2] before refiner denoise")
 
         for step_idx, t in enumerate(video_scheduler.timesteps, start=1):
@@ -741,8 +827,12 @@ class Magi2InferenceEngine:
             print_rank_0(
                 f"[magi2 refiner] REFINER_STEP_DONE {step_idx}/{len(video_scheduler.timesteps)}"
             )
+            if reduce_32gb:
+                torch.cuda.empty_cache()
 
         print_mem_info_rank_0("[magi2] after refiner denoise")
+        if reduce_32gb:
+            _refiner_32gb_mem("refiner scope peak")
 
         OffloadUtils.maybe_offload(self.magi2_refiner, self._refiner_mode)
         return latent_video, magi2_refiner_audio_latent
@@ -763,7 +853,9 @@ class Magi2InferenceEngine:
         if not psm.is_group_first_rank("cp"):
             decoded = None
         elif hasattr(self, "turbo_vae"):
-            decoded = self.turbo_vae.decode(z).float()
+            decoded = self.turbo_vae.decode(
+                z, output_offload=env_is_true("MAGI2_TURBO_VAE_OUTPUT_OFFLOAD")
+            ).float()
         else:  # MAGI2_TURBO_VAE=0: full Wan2.2 decoder (slower, possibly sharper)
             decoded = self.vae.decode(z)
         OffloadUtils.maybe_offload(self.vae, self._vae_mode)

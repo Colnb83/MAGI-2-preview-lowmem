@@ -88,7 +88,8 @@ class Magi2PreviewSampler:
         if _cfg_sequential() and model_input.x_t.shape[0] > 1:
             return self._forward_sequential(model_input)
         model_input = self.data_proxy.process_input(model_input)
-        self.model.to(self.device)
+        if not env_is_true("MAGI2_MOE_CPU_OFFLOAD"):
+            self.model.to(self.device)
         model_output = self.model(*model_input)
         return self.data_proxy.process_output(model_output)
 
@@ -105,7 +106,8 @@ class Magi2PreviewSampler:
         batch axis, so ``cfg_velocity`` is unchanged.
         """
         batch_size = model_input.x_t.shape[0]
-        self.model.to(self.device)
+        if not env_is_true("MAGI2_MOE_CPU_OFFLOAD"):
+            self.model.to(self.device)
         videos, audios = [], []
         for i in range(batch_size):
             single = _slice_model_input(model_input, i, batch_size)
