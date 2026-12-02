@@ -33,6 +33,12 @@ Everything is under `/home/colin/FASTSTORE/magi2/`. Nothing was pushed anywhere.
    1080p, two prompts in a row. The preview denoiser matches the pipeline to run-to-run noise;
    the refiner is bit-identical. Details and the graph: `comfyui-magi2-native/README.md`.
 
+## Consumer engine MVP, 29 Nov 2026
+
+`wt-integ` supports RAM-resident and lazy SSD expert stores, double-buffered prefetch, `scripts/plan_engine.py`, direct BF16 text-encoder tapping, refiner 32 GiB/layer streaming, and tiled TurboVAE decode. A full offline 100+5 1080p job produced a recognizable fox at 30.8 GiB preview / 23.72 GiB refiner reserved memory. Late buffer reuse caused noisy previews and is experimental; keep `MAGI2_MOE_PREFETCH_LATE=0`. Direct text tapping was ruled out by bit-identical embeddings, and tiled VAE reproduced the fox from the known-good latent. The native refiner-only probe passed at 30.69 GiB reserved after an allocator fix. Full HTTP 100+5 passed with a recognizable fox at 30.8 GiB preview / 19.42 GiB refiner reserved memory. Full native 100+5 also passed with a recognizable fox at 31.00 GiB allocated / 31.67 GiB reserved using synchronous experts, `MAGI2_MOE_EMPTY_CACHE=1` and `--disable-cuda-malloc`; its sampled device peak was 28.94 GiB. A further 22 GB profile passed full 100+5 native and HTTP runs with recognizable foxes; full native peaked at 21.35 GiB allocated / 21.69 GiB reserved. A separately validated CPU-residual five-step refiner reached 15.61 GiB allocated / 18.39 GiB reserved. These modes trade substantial speed for lower memory; see `SINGLE_GPU.md` for the switches and RAM limits. SSD cold mode reached 52.0 GiB host RSS.
+
+The newer all-SSD path additionally streams the original Qwen text encoder and both models' non-expert layers without full CPU backups. Qwen features were bit-identical at 8 and 1024 tokens with 5.88 GiB peak RSS; persistent prompt-feature caching is implemented. An all-SSD two-step 540p job completed with valid media at 9.3 GiB RSS after decode and 11.8 GiB reserved after denoise. The refiner's direct-CPU activation path matched the RAM layer store in the small A/B probe; full-size alternating forwards peaked at 8.74 GiB. Fused per-tile NVFP4 decode, single-layer lookahead, exact attention-allocation release and CPU-parked pre/post adapters and a BF16 pre-adapter output reached 16.04 GiB physical GPU memory and 10.1 GiB peak RSS in a clean one-step preview. A complete 1+1 1080p job also passed. The full 100-preview + 5-refiner-step 1080p schedule now passes the 18 GiB VRAM / 32 GiB RAM target with a recognizable fox: **17.0049 GiB physical GPU memory** (17413 MiB over 1756 five-second samples), **28.9 GiB peak process RSS**, and **8732.4 s (145.5 min)** total runtime. The output is `wt-integ/output/runs/consumer_18gb_final_1080_full/sample_000.mp4`. This is about 3x the full 32 GiB HTTP job's runtime, with substantial SSD traffic and latency as the trade-off. See `wt-integ/docs/SINGLE_GPU.md` and `docs/PERF_LOG.md` for the complete profile and measurements.
+
 ## Use it (fish)
 
 ### One GPU
@@ -52,7 +58,7 @@ checkout and only tells ComfyUI where the MAGI-2 files already are):
 
 ```fish
 cd /home/colin/SAMSUNGSSD/comfyui
-env MAGI2_CKPT_ROOT=/home/colin/FASTSTORE/magi2/ckpt MAGI2_NVFP4_CKPT=/home/colin/FASTSTORE/magi2/ckpt-nvfp4 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True /home/colin/anaconda3/bin/python main.py --extra-model-paths-config /home/colin/FASTSTORE/magi2/comfy-models/extra_model_paths.yaml
+env MAGI2_CKPT_ROOT=/home/colin/FASTSTORE/magi2/ckpt MAGI2_NVFP4_CKPT=/home/colin/FASTSTORE/magi2/ckpt-nvfp4 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True /home/colin/anaconda3/bin/python main.py --disable-cuda-malloc --extra-model-paths-config /home/colin/FASTSTORE/magi2/comfy-models/extra_model_paths.yaml
 ```
 
 Two ways to use it, both in `comfyui-magi2-native/workflows/` (API format):
@@ -102,7 +108,7 @@ Without ComfyUI, the same service from the shell:
 
 ```fish
 cd /home/colin/FASTSTORE/magi2/wt-integ
-scripts/magi2_client.py run --prompt-file prompts/fox_structured.json --steps 50 -o fox.mp4
+/home/colin/anaconda3/bin/python scripts/magi2_client.py run --prompt-file prompts/fox_structured.json --steps 50 -o fox.mp4
 ```
 
 One-shot run without the service, as before, now with NVFP4:
@@ -174,6 +180,9 @@ differences between any two runs are expected.
   Three lesser findings are open: see "Unverified and open".
 
 ## Unverified and open
+
+- **CPU-resident expert prep, 28 Nov 2026 (uncommitted in `wt-integ`):** `MAGI2_MOE_CPU_OFFLOAD=1` keeps routed NVFP4 codes/scales in RAM and stages them synchronously for the existing GPU dequant kernel; `MAGI2_MOE_OFFLOAD_PIN=1` optionally pins the whole store. Defaults remain resident. CPU synthetic load/layout/release/reload passed for all three matrices, and real layer-19 `W_down` repacked byte-exactly. A real-weights four-step 540p GPU 1 run completed with valid video/audio: 10.5 GB allocated / 15.0 GB reserved after init and 10.6 / 27.0 after denoise, against resident init 67.5 / 72.0. Steps 3-4 were 34.03 / 32.50 s with route dumping. Double-buffered next-layer prefetch (`MAGI2_MOE_PREFETCH=1`) is now implemented: focused probes were bit-exact in pinned/unpinned modes with at most two staged layers, and five-step real-weights runs completed with 350 hits / 10 first-layer misses. Unpinned and pinned prefetch were effectively tied; unpinned used 109.0 GB host RSS against 118.8 GB pinned. The 100-step 540p run completed with valid media: 46 min 28 s total, 26.91 s/step median for steps 3-100, 12.2 GB allocated / 30.8 GB reserved after denoise, and 7000 hits / 200 expected misses. The two-clip 1080p release/reload validation also completed: both outputs are valid 1920x1088 video with stereo audio; each released 57.0 GiB for the refiner, and clip 2 reloaded experts in 16.2 s before generating successfully. Service validation has passed repeated 540p jobs and a 1080p job; native ComfyUI results are in `docs/PERF_LOG.md`. Details: `wt-integ/docs/SINGLE_GPU.md`, `docs/PERF_LOG.md`.
+- **Route-cache prep:** multi-call routes-only dumps and `scripts/nvfp4_probe.py routes` now analyze every earlier/later call pair. Single-GPU sequential-CFG dumps show early layers using 91-96% of all 3,072 experts and late layers 60-82%; hot-set stability varies sharply by layer and CFG call pair. Route coverage is not equivalent to bytes saved. Data: `wt-integ/output/route_overlap_v4.json`; prior two-rank analysis: `scratch-nvfp4-quant/route_offload_analysis.json`.
 
 - **1080p works on two cards through the launcher, not yet through the service.** Run on
   26 Nov with NVFP4: `--resolution 1080p`, 36 min 35 s, peak 89.1 / 94.6 GiB (GPU 1 within

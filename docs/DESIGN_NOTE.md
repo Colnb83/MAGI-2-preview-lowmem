@@ -106,6 +106,6 @@ and the fallback is the brief's original task 4 (Ulysses only, 17 %, expert disp
 | Fewer steps | 50 steps: 14 min 1 s; 32 steps: 9 min 53 s (measured, FP8) | Clips `steps_50.mp4`, `steps_32.mp4` are ready for you to judge; default unchanged |
 | Tile `64,256,64,1,8` for the MoE kernel | about 0.27 s/step (bench only) | Not tried in the model |
 | Mixed precision experts | `W_up` is the least sensitive tensor (2.9 to 6.7 % output error when it alone is NVFP4, real activations). NVFP4 for `W_up` only, FP8 for `W_gate`/`W_down`, would sit between the two schemes: about 54 GiB per GPU after load (estimate) | Not built |
-| Attention (36 % of the step) | Unknown; nothing in the brief addresses it | Not investigated |
-| Text-encode cache | Saves 12 to 42 s per repeated prompt | Not built; the service already avoids the weight reload |
+| Attention (36 % of the step) | Exact pre-norm/QKV lifetime release saves about 1.1 GiB of reservation in the short-run SSD profile | Implemented behind `MAGI2_PREVIEW_RELEASE_ATTENTION=1`; fused per-tile NVFP4 MoE decode is also available |
+| Text-encode cache | Saves repeated encoding work; exact SSD layer streaming removes the 52 GB resident encoder | Implemented: `MAGI2_TEXT_FEATURE_CACHE_DIR` and `MAGI2_TEXT_ENCODER_SSD_STREAM=1`; bit-identical 8/1024-token and Docker/host comparisons |
 | `OMP_NUM_THREADS=32` | No measurable difference from 16 | Measured, inconclusive |
