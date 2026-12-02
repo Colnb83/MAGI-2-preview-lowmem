@@ -1,22 +1,71 @@
-# MAGI-2-preview on 2× RTX PRO 6000 Blackwell
+# MAGI-2-preview on one GPU, down to a 32 GB RTX 5090
 
-A port of [Sand AI's MAGI-2-preview](https://github.com/SandAI-org/MAGI-2-preview) that runs on a
-**single workstation with two 96 GB Blackwell GPUs** instead of the reference 8× H100/H200.
-It generates 10-second clips with synchronized sound, from text or from text + image, at
-896×512 (540p) or 1920×1088 (1080p).
+A port of [Sand AI's MAGI-2-preview](https://github.com/SandAI-org/MAGI-2-preview), a 114B-parameter
+mixture-of-experts audio-video model (6B active per token), that runs on **a single GPU** instead of
+the reference 8× H100/H200. It generates 10-second clips with synchronized sound, from text or from
+text + image, at 896×512 (540p) or 1920×1088 (1080p).
 
-MAGI-2-preview is a 114B-parameter mixture-of-experts audio-video model (6B active per token).
-The upstream code needs FA3 and MagiAttention kernels that exist only for Hopper (sm_90), and it
-assumes 8 GPUs with 80 GB each plus enough host RAM to park whole models.
-This fork changes the parts that block other hardware and leaves the model and sampling the same.
+Memory profiles, all validated with the full 100 preview + 5 refiner step 1080p schedule:
+
+| Profile | GPU memory (peak) | Host RAM (peak) | Full 1080p clip | Fits |
+|---|---|---|---|---|
+| Resident | ~82 GiB | ~64 GB (suggested) | 47 min | RTX PRO 6000 (96 GB) |
+| 32 GiB | 30.8 GiB reserved | ~112 GiB | 49 min | too tight for a 32 GB card |
+| **22 GiB** | **21.7 GiB reserved** | **~131 GiB** | **~93 min** | **RTX 5090 (32 GB)**, with room for a desktop |
+| 18 GiB all-SSD | 17.0 GiB | **28.9 GiB** | 146 min | RTX 5090 on a machine with 32-64 GB of RAM |
+
+Measured on an RTX PRO 6000 Blackwell (sm_120, the same architecture as the RTX 5090) with the
+memory limited by these profiles. **Not yet run on an actual RTX 5090.**
 
 The original upstream README (model description, prompt-enhancement details) is kept at
-[`docs/UPSTREAM_README.md`](docs/UPSTREAM_README.md).
+[`docs/UPSTREAM_README.md`](docs/UPSTREAM_README.md). The two-GPU (2× 96 GB) setup this fork started
+from is documented further down; it shares the setup steps.
+
+---
+
+## Run on an RTX 5090 (32 GB)
+
+Do the [setup](#setup) first (clone, Docker image), then fetch the weights. You need the
+pre-quantised NVFP4 preview model instead of the 228 GB original:
+
+```bash
+scripts/download_weights.sh --only refiner,text_encoder,vae,turbo_vae,stable-audio-open-1.0   # ~79 GB into ../ckpt
+hf download colinb83/MAGI-2-preview-NVFP4 --include "preview/*" --local-dir ../ckpt-nvfp4      # ~72 GB
+```
+
+### 22 GiB profile (needs ~131 GiB host RAM)
+
+```bash
+env MAGI2_GPU=0 MAGI2_MOE_CPU_OFFLOAD=1 MAGI2_MOE_EXPERT_STORE=ram \
+  MAGI2_PREVIEW_STREAM_LAYERS=1 MAGI2_MOE_PREFETCH=0 MAGI2_MOE_EMPTY_CACHE=1 \
+  MAGI2_REFINER_32GB=1 MAGI2_REFINER_STREAM_LAYERS=1 MAGI2_REFINER_CPU_ACTIVATIONS=1 \
+  MAGI2_REFINER_LOWMEM_HEADS=4 MAGI2_REFINER_LOWMEM_TOKENS=2048 \
+  MAGI2_TURBO_VAE_OUTPUT_OFFLOAD=1 MAGI2_TURBO_VAE_TILE_HW="16 16" MAGI2_TURBO_VAE_TILE_OVERLAP=16 \
+  scripts/run_local_1gpu.sh --resolution 1080p --seed 42 \
+  --num-inference-steps 100 --refiner-num-inference-steps 5 \
+  --prompt-file prompts/fox_structured.json
+```
+
+Full native and HTTP runs peaked at 21.35 GiB allocated / 21.69 GiB reserved and produced the
+expected clip. Most of the host RAM goes to the 27B text encoder (BF16, on the CPU) and the
+RAM-resident experts.
+
+### 18 GiB all-SSD profile (32 GB of RAM is enough)
+
+If the machine doesn't have ~131 GiB of RAM, this profile streams the text encoder, the non-expert
+layers and the experts straight from the NVMe drive. It is slower (about 2.5 hours per 1080p clip)
+and reads a lot from disk. The full command is in
+[`docs/SINGLE_GPU.md`](docs/SINGLE_GPU.md#18-gib-vram--32-gib-ram-ssd-profile-validated).
+
+Every switch, the measurements behind them and the 32 GiB variant are in
+[`docs/SINGLE_GPU.md`](docs/SINGLE_GPU.md); raw numbers are in [`docs/PERF_LOG.md`](docs/PERF_LOG.md).
+Leave `MAGI2_MOE_PREFETCH_LATE` unset: it corrupts the output.
 
 ---
 
 ## Contents
 
+- [Run on an RTX 5090 (32 GB)](#run-on-an-rtx-5090-32-gb)
 - [What's different from upstream](#whats-different-from-upstream)
 - [Requirements](#requirements)
 - [Setup](#setup)
@@ -59,6 +108,9 @@ The sampler, schedulers, configs (apart from the parallel sizes) and default hyp
 ---
 
 ## Requirements
+
+This section is for the original two-GPU setup. For one card, see
+[Run on an RTX 5090](#run-on-an-rtx-5090-32-gb) and [`docs/SINGLE_GPU.md`](docs/SINGLE_GPU.md).
 
 **Tested on:** 2× NVIDIA RTX PRO 6000 Blackwell Workstation Edition (96 GB, sm_120), AMD Threadripper
 PRO 9955WX (16 cores), 122 GB RAM, NVMe SSD, Ubuntu with driver 595.99, Docker + NVIDIA Container Toolkit.
