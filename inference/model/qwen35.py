@@ -14,7 +14,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import tempfile
 from collections.abc import Iterable
 from typing import Any, Optional
 
@@ -230,8 +233,11 @@ class Qwen35TextEncoder:
         skip_layer: int = 0,
     ):
         self.device = device
+        self.model_path = os.path.realpath(model_path)
+        self.precision = precision
         self.max_length = max_length
         self.skip_layer = skip_layer
+        self.ssd_stream = os.environ.get("MAGI2_TEXT_ENCODER_SSD_STREAM") == "1"
         self.tokenizer = AutoTokenizer.from_pretrained(model_path, padding_side="right")
 
         cjk_split = pre_tokenizers.Split(
@@ -245,14 +251,30 @@ class Qwen35TextEncoder:
             [cjk_split, original_pre_tokenizer]
         )
 
-        from transformers import Qwen3_5TextModel
+        if self.ssd_stream:
+            from inference.model.qwen35_streaming import Qwen35SSDTextModel
 
-        self.text_model = Qwen3_5TextModel.from_pretrained(
-            model_path, torch_dtype=precision
-        )
+            self.text_model = Qwen35SSDTextModel(model_path, precision, skip_layer)
+        else:
+            from transformers import Qwen3_5TextModel
+
+            self.text_model = Qwen3_5TextModel.from_pretrained(
+                model_path, torch_dtype=precision
+            )
         self.to(device)
         self.text_model.eval()
         self.text_model.requires_grad_(False)
+        self.direct_tap = os.environ.get("MAGI2_TEXT_ENCODER_DIRECT_TAP") == "1"
+        self._tap_output = None
+        self._tap_handle = None
+        if self.direct_tap and not self.ssd_stream:
+            target = len(self.text_model.layers) - self.skip_layer - 1
+            if target < 0 or target >= len(self.text_model.layers):
+                raise ValueError(f"Text encoder skip_layer={self.skip_layer} is outside the model")
+            target_module = self.text_model.norm if self.skip_layer == 0 else self.text_model.layers[target]
+            def capture_tap(_module, _args, output):
+                self._tap_output = output[0] if isinstance(output, tuple) else output
+            self._tap_handle = target_module.register_forward_hook(capture_tap)
 
     def to(self, device: str | torch.device):
         self.text_model.to(device)
@@ -314,10 +336,46 @@ class Qwen35TextEncoder:
                 )
         return torch.stack(embeddings, dim=0)
 
+    def _feature_cache_path(self, prompt: str) -> str | None:
+        cache_dir = os.environ.get("MAGI2_TEXT_FEATURE_CACHE_DIR")
+        if not cache_dir:
+            return None
+        identity = {
+            "version": 1,
+            "model_path": self.model_path,
+            "precision": str(self.precision),
+            "skip_layer": self.skip_layer,
+            "max_length": self.max_length,
+            "prompt": prompt,
+        }
+        digest = hashlib.sha256(
+            json.dumps(identity, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        return os.path.join(cache_dir, f"{digest}.pt")
+
+    def _cache_feature(self, output: torch.Tensor, cache_path: str | None) -> torch.Tensor:
+        if cache_path is None:
+            return output
+        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+        temporary = tempfile.NamedTemporaryFile(dir=os.path.dirname(cache_path), delete=False)
+        try:
+            with temporary:
+                torch.save(output.detach().to("cpu"), temporary)
+            os.replace(temporary.name, cache_path)
+        finally:
+            if os.path.exists(temporary.name):
+                os.unlink(temporary.name)
+        return output
+
     @torch.inference_mode()
     def encode(self, prompt: str) -> torch.Tensor:
         prompt = self._normalize_prompt(prompt)
         device = next(self.text_model.parameters()).device
+        cache_path = self._feature_cache_path(prompt)
+        if cache_path is not None and os.path.exists(cache_path):
+            return torch.load(cache_path, map_location="cpu", weights_only=True).to(
+                device=device, dtype=self.precision
+            )
         inputs = self.tokenizer(
             [prompt],
             return_tensors="pt",
@@ -325,12 +383,25 @@ class Qwen35TextEncoder:
             max_length=self.max_length,
             truncation=True,
         ).to(device)
-        outputs = self.text_model(
-            input_ids=inputs["input_ids"],
-            attention_mask=inputs["attention_mask"],
-            output_hidden_states=True,
-            return_dict=True,
-        )
-        if self.skip_layer == 0:
-            return outputs.last_hidden_state
-        return outputs.hidden_states[-(self.skip_layer + 1)]
+        self._tap_output = None
+        kwargs = {
+            "input_ids": inputs["input_ids"],
+            "attention_mask": inputs["attention_mask"],
+            "output_hidden_states": not self.direct_tap,
+            "return_dict": True,
+        }
+        if self.direct_tap:
+            kwargs["use_cache"] = False
+        outputs = self.text_model(**kwargs)
+        if self.ssd_stream:
+            output = outputs
+        elif self.direct_tap:
+            if self._tap_output is None:
+                raise RuntimeError("Text encoder direct tap did not capture the requested output")
+            output = self._tap_output
+            self._tap_output = None
+        elif self.skip_layer == 0:
+            output = outputs.last_hidden_state
+        else:
+            output = outputs.hidden_states[-(self.skip_layer + 1)]
+        return self._cache_feature(output, cache_path)
