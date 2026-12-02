@@ -87,6 +87,10 @@ class OffloadUtils:
         """Load a model configured for roundtrip offload to GPU."""
         if not hasattr(model, _BACKUP_ATTR):
             raise RuntimeError("OffloadUtils.setup() must be called with roundtrip mode before load()")
+        if hasattr(model, "_refiner_ssd_store"):
+            model.pre_adapter.to(device)
+            model.post_adapter.to(device)
+            return
         model.to(device)
 
     @staticmethod
@@ -94,6 +98,10 @@ class OffloadUtils:
         """Restore CPU tensor pointers so GPU weights become unreferenced and GC-able."""
         backup: ModuleStateBackup | None = getattr(model, _BACKUP_ATTR, None)
         if backup is None:
+            if hasattr(model, "_refiner_ssd_store"):
+                model.pre_adapter.to("cpu")
+                model.post_adapter.to("cpu")
+                return
             model.to("cpu")
             return
         ModuleStateUtils.restore(model, backup)

@@ -27,6 +27,26 @@ from inference.infra.checkpoint.magi2_checkpointing import (
 from inference.utils import env_is_true, print_rank_0
 
 
+def _move_nonexpert_weights_to_gpu_(model: torch.nn.Module, device: torch.device) -> None:
+    from inference.model.magi2_preview import CoreMultiHeadMoE
+
+    offloaded = set()
+    for module in model.modules():
+        if isinstance(module, CoreMultiHeadMoE) and module.cpu_offload_experts:
+            for name in module._EXPERT_PARAM_NAMES:
+                offloaded.update(
+                    id(getattr(module, f"{name}{suffix}"))
+                    for suffix in ("", "_bscale", "_scale")
+                )
+    moved = 0
+    tensors = list(model.named_parameters()) + list(model.named_buffers())
+    for name, tensor in tensors:
+        if id(tensor) not in offloaded and tensor.device.type == "cpu":
+            tensor.data = tensor.data.to(device)
+            moved += 1
+    print_rank_0(f"[magi2] Moved {moved} non-expert CPU tensors to GPU; routed experts use the configured off-device store")
+
+
 def load_magi2_model(config: Magi2Config) -> torch.nn.Module:
     """Load the MAGI-2 DiT model from checkpoint."""
     from inference.model.magi2_preview import Transformer
@@ -70,7 +90,10 @@ def load_magi2_model(config: Magi2Config) -> torch.nn.Module:
         del state_dict
         gc.collect()
 
-    model = model.to(f"cuda:{torch.cuda.current_device()}")
+    if env_is_true("MAGI2_MOE_CPU_OFFLOAD"):
+        _move_nonexpert_weights_to_gpu_(model, torch.device("cuda", torch.cuda.current_device()))
+    else:
+        model = model.to(f"cuda:{torch.cuda.current_device()}")
     model.eval()
     adapter_path = (os.environ.get("MAGI2_ADAPTER") or "").strip()
     if adapter_path:
@@ -79,6 +102,29 @@ def load_magi2_model(config: Magi2Config) -> torch.nn.Module:
 
         meta = load_adapter(model, adapter_path)
         print_rank_0(f"[magi2] adapter {adapter_path}: step {meta.get('step')}, lora {meta.get('lora')} rank {meta.get('rank')}, native {meta.get('native')}")
+    if env_is_true("MAGI2_PREVIEW_STREAM_LAYERS"):
+        if not env_is_true("MAGI2_MOE_CPU_OFFLOAD"):
+            raise ValueError("MAGI2_PREVIEW_STREAM_LAYERS=1 requires MAGI2_MOE_CPU_OFFLOAD=1")
+        nonexpert_store = (os.environ.get("MAGI2_PREVIEW_NONEXPERT_STORE") or "ram").strip().lower()
+        if nonexpert_store == "ssd":
+            if env_is_true("SKIP_LOAD_MODEL"):
+                raise ValueError("Preview SSD non-expert streaming cannot use SKIP_LOAD_MODEL=1")
+            if adapter_path:
+                raise ValueError("Preview SSD non-expert streaming does not yet support MAGI2_ADAPTER")
+            from inference.infra.checkpoint.magi2_checkpointing import stream_preview_nonexpert_layers_ssd_
+
+            stream_preview_nonexpert_layers_ssd_(model, config.engine_config)
+        elif nonexpert_store == "ram":
+            from inference.infra.checkpoint.magi2_checkpointing import stream_preview_nonexpert_layers_
+
+            stream_preview_nonexpert_layers_(model)
+        else:
+            raise ValueError("MAGI2_PREVIEW_NONEXPERT_STORE must be ram or ssd")
+    if env_is_true("MAGI2_PREVIEW_CPU_ADAPTERS"):
+        model.pre_adapter.to("cpu")
+        model.post_adapter.to("cpu")
+        model._magi2_cpu_adapters = True
+        print_rank_0("[magi2] preview pre/post adapters parked on CPU between uses")
     gc.collect()
     torch.cuda.empty_cache()
     return model
@@ -110,5 +156,11 @@ def load_magi2_refiner(config: Magi2Config) -> torch.nn.Module:
 
     del state_dict
     gc.collect()
+    if (os.environ.get("MAGI2_REFINER_NONEXPERT_STORE") or "ram").strip().lower() == "ssd":
+        if not env_is_true("MAGI2_REFINER_STREAM_LAYERS"):
+            raise ValueError("MAGI2_REFINER_NONEXPERT_STORE=ssd requires MAGI2_REFINER_STREAM_LAYERS=1")
+        from inference.infra.checkpoint.magi2_checkpointing import stream_refiner_nonexpert_layers_ssd_
+
+        stream_refiner_nonexpert_layers_ssd_(model, model_path)
     model.eval()
     return model

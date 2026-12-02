@@ -15,6 +15,9 @@ checkpoint is written.  Subcommands:
               anatomy JSON).
   dequant     NVFP4 -> bf16 on the GPU, plain PyTorch and Triton, timed against
               the fork's FP8 -> bf16 (run in the image, under the GPU lock).
+  routes      expert coverage, hot-set skew and adjacent-call cache coverage
+              from MAGI2_MOE_DUMP_DIR files (CPU only).
+  prefetch    bit-exact double-buffered NVFP4 staging on synthetic banks (GPU).
   caps        does this Triton have an FP4 dtype / FP4 tl.dot / the SM100
               e2m1 PTX conversion (run in either environment).
 
@@ -1627,6 +1630,194 @@ def cmd_caps(args) -> dict:
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+def cmd_prefetch(args) -> dict:
+    """Exercise double-buffered expert staging on synthetic NVFP4 banks."""
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    os.environ["MAGI2_MOE_QUANT"] = "nvfp4"
+    os.environ["MAGI2_MOE_CPU_OFFLOAD"] = "1"
+    os.environ["MAGI2_MOE_PREFETCH"] = "1"
+    os.environ["MAGI2_MOE_OFFLOAD_PIN"] = "1" if args.pin else "0"
+    os.environ["MAGI2_MOE_PREFETCH_LATE"] = "1" if args.late else "0"
+    torch = T()
+    from inference.flash_mh_moe.expert_prefetch import expert_prefetcher
+    from inference.flash_mh_moe.nvfp4 import nvfp4_dequant_reference
+    from inference.model.magi2_preview import CoreMultiHeadMoE, CoreMultiHeadMoEConfig
+
+    modules = []
+    references = {}
+    torch.manual_seed(args.seed)
+    for module_index in range(3):
+        module = CoreMultiHeadMoE(CoreMultiHeadMoEConfig(
+            hidden_size=32, num_heads=2, num_experts=4, top_k=2,
+            expert_intermediate_size=32, num_layers=3, params_dtype=torch.bfloat16,
+        ))
+        modules.append(module)
+        for name in EXPERT_NAMES:
+            param = getattr(module, name)
+            value = torch.randn(
+                param.shape[0], param.shape[1], param.shape[2] * 2,
+                dtype=torch.bfloat16, device="cuda",
+            )
+            module.load_expert_weight_(name, value)
+            references[(module._moe_key, name)] = nvfp4_dequant_reference(
+                getattr(module, name), getattr(module, f"{name}_bscale"), getattr(module, f"{name}_scale")
+            )
+    torch.cuda.synchronize()
+    max_staged = 0
+    pending = []
+    for _pass in range(2):
+        for index, module in enumerate(modules):
+            next_module = modules[index + 1] if index + 1 < len(modules) else None
+            expert_prefetcher.begin(module, next_module)
+            max_staged = max(max_staged, len(expert_prefetcher.staged))
+            for name in EXPERT_NAMES:
+                actual = module._expert_weight(name)
+                pending.append((module._moe_key, name, actual))
+            expert_prefetcher.end(module, next_module)
+    torch.cuda.synchronize()
+    for key, name, actual in pending:
+        if not torch.equal(actual.cpu(), references[(key, name)]):
+            raise AssertionError(f"Prefetch mismatch: module {key}, {name}")
+    result = {
+        "passes": 2,
+        "modules": 3,
+        "tensors_compared": 18,
+        "bit_exact": True,
+        "max_staged_layers": max_staged,
+        "prefetch_hits": expert_prefetcher.hits,
+        "on_demand_misses": expert_prefetcher.misses,
+        "pinned": bool(args.pin),
+        "late": bool(args.late),
+    }
+    assert max_staged <= 2
+    assert expert_prefetcher.hits == 4 and expert_prefetcher.misses == 2
+    print(json.dumps(result))
+    return result
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def cmd_routes(args) -> dict:
+    """Summarize expert coverage and hot-set skew from MAGI2_MOE_DUMP_DIR files."""
+    torch = T()
+    paths = sorted(glob.glob(os.path.join(args.dump_dir, "moe_key*_call*.pt")))
+    if not paths:
+        raise FileNotFoundError(f"No moe_key*_call*.pt files in {args.dump_dir}")
+    layers = []
+    observations = {}
+    for path in paths:
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+        indices = payload["topk_indices"].long()
+        if indices.ndim != 3:
+            raise ValueError(f"{path}: expected [heads, tokens, topk], got {tuple(indices.shape)}")
+        heads, tokens, topk = indices.shape
+        expert_ids = indices + torch.arange(heads).view(heads, 1, 1) * args.num_experts
+        counts = torch.bincount(
+            expert_ids.reshape(-1), minlength=heads * args.num_experts
+        ).view(heads, args.num_experts)
+        flat_counts = counts.reshape(-1)
+        used = flat_counts > 0
+        descending = flat_counts.sort(descending=True).values.double()
+        cumulative = descending.cumsum(0) / descending.sum()
+        hot = {}
+        for percent in (50, 80, 90, 95, 99):
+            n = int(torch.searchsorted(cumulative, torch.tensor(percent / 100.0)).item()) + 1
+            hot[f"experts_for_{percent}_percent_routes"] = min(n, len(descending))
+        cache_coverage = {}
+        hot_ids = {}
+        for percent in (5, 10, 25, 50):
+            n = max(1, len(descending) * percent // 100)
+            ids = flat_counts.argsort(descending=True)[:n]
+            hot_ids[percent] = ids
+            cache_coverage[f"hottest_{percent}_percent_experts_route_fraction"] = float(
+                flat_counts[ids].double().sum() / flat_counts.sum()
+            )
+        observations.setdefault(int(payload["moe_key"]), []).append({
+            "call": int(payload["call"]),
+            "counts": flat_counts,
+            "used": used,
+            "hot_ids": hot_ids,
+        })
+        per_head = []
+        for head, head_counts in enumerate(counts):
+            head_used = head_counts > 0
+            per_head.append({
+                "head": head,
+                "used_experts": int(head_used.sum()),
+                "used_fraction": float(head_used.float().mean()),
+                "routes_per_used_expert_mean": float(head_counts.sum() / head_used.sum()),
+                "routes_per_expert_max": int(head_counts.max()),
+            })
+        used_counts = flat_counts[used]
+        layers.append({
+            "file": os.path.basename(path),
+            "moe_key": int(payload["moe_key"]),
+            "call": int(payload["call"]),
+            "heads": heads,
+            "tokens_per_head": tokens,
+            "topk": topk,
+            "routes": int(flat_counts.sum()),
+            "used_experts": int(used.sum()),
+            "total_experts": int(flat_counts.numel()),
+            "used_fraction": float(used.float().mean()),
+            "unused_fraction": 1.0 - float(used.float().mean()),
+            "routes_per_used_expert_mean": float(used_counts.double().mean()),
+            "routes_per_used_expert_min": int(used_counts.min()),
+            "routes_per_used_expert_max": int(used_counts.max()),
+            "used_expert_nvfp4_gib": int(used.sum()) * 552972 / 2**30,
+            "all_expert_nvfp4_gib": int(flat_counts.numel()) * 552972 / 2**30,
+            **hot,
+            **cache_coverage,
+            "per_head": per_head,
+        })
+        print(
+            f"moe {payload['moe_key']:02d}: {int(used.sum())}/{flat_counts.numel()} experts "
+            f"({float(used.float().mean()):.1%}), "
+            f"90% routes in {hot['experts_for_90_percent_routes']} experts, "
+            f"hottest 10% cover {cache_coverage['hottest_10_percent_experts_route_fraction']:.1%} of routes"
+        )
+    temporal = []
+    for moe_key, calls in sorted(observations.items()):
+        calls.sort(key=lambda item: item["call"])
+        for previous_index, previous in enumerate(calls):
+            for current in calls[previous_index + 1:]:
+                used_intersection = (previous["used"] & current["used"]).sum()
+                used_union = (previous["used"] | current["used"]).sum()
+                entry = {
+                    "moe_key": moe_key,
+                    "previous_call": previous["call"],
+                    "call": current["call"],
+                    "call_gap": current["call"] - previous["call"],
+                    "used_expert_jaccard": float(used_intersection / used_union),
+                }
+                for percent, previous_ids in previous["hot_ids"].items():
+                    current_ids = current["hot_ids"][percent]
+                    intersection = torch.isin(previous_ids, current_ids).sum()
+                    union = len(previous_ids) + len(current_ids) - intersection
+                    entry[f"hottest_{percent}_percent_expert_jaccard"] = float(intersection / union)
+                    entry[f"previous_hottest_{percent}_percent_route_coverage"] = float(
+                        current["counts"][previous_ids].double().sum() / current["counts"].sum()
+                    )
+                temporal.append(entry)
+                print(
+                    f"moe {moe_key:02d} call {previous['call']} -> {current['call']}: "
+                    f"used Jaccard {entry['used_expert_jaccard']:.1%}, "
+                    f"previous hot 10% covers {entry['previous_hottest_10_percent_route_coverage']:.1%}"
+                )
+    return {
+        "dump_dir": args.dump_dir,
+        "num_experts_per_head": args.num_experts,
+        "layers": layers,
+        "temporal": temporal,
+        "note": "Per-call hot sets are oracle sets. Temporal coverage measures how well an earlier call's fixed hot set would serve a later call.",
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1682,12 +1873,19 @@ def main(argv=None) -> int:
     p = common(sub.add_parser("pr24check"))
     p.add_argument("--ckpt", required=True)
     p.add_argument("--pr24-dir", required=True, help="dir holding inference/flash_mh_moe/nvfp4_{pack,fake}.py from branch pr24")
+    p = common(sub.add_parser("prefetch"))
+    p.add_argument("--pin", action="store_true")
+    p.add_argument("--late", action="store_true")
+    p.add_argument("--seed", type=int, default=0)
+    p = common(sub.add_parser("routes"))
+    p.add_argument("--dump-dir", required=True)
+    p.add_argument("--num-experts", type=int, default=256)
     p = common(sub.add_parser("caps"))
     p.add_argument("--gpu", action="store_true")
     args = ap.parse_args(argv)
 
     result = {"anatomy": cmd_anatomy, "crosscheck": cmd_crosscheck, "weights": cmd_weights, "size": cmd_size,
-              "dequant": cmd_dequant, "caps": cmd_caps, "pr24check": cmd_pr24check, "impl": cmd_impl, "realinputs": cmd_realinputs, "filecheck": cmd_filecheck, "streamcheck": cmd_streamcheck}[args.cmd](args)
+              "dequant": cmd_dequant, "caps": cmd_caps, "pr24check": cmd_pr24check, "impl": cmd_impl, "realinputs": cmd_realinputs, "filecheck": cmd_filecheck, "streamcheck": cmd_streamcheck, "routes": cmd_routes, "prefetch": cmd_prefetch}[args.cmd](args)
     result["argv"] = sys.argv[1:]
     if args.json:
         Path(args.json).parent.mkdir(parents=True, exist_ok=True)

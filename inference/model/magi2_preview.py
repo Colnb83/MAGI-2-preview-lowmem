@@ -2506,10 +2506,15 @@ class Attention(nn.Module):
         qkv = self.linear_qkv(x, modality_dispatcher=modality_dispatcher)
         q, k, v = torch.split(qkv, [self.q_size, self.kv_size, self.kv_size], dim=1)
 
+        release_attention = env_is_true("MAGI2_PREVIEW_RELEASE_ATTENTION")
         q = q.view(hidden_states.size(0), self.num_heads_q, self.head_dim).clone()
         k = k.view(hidden_states.size(0), self.num_heads_kv, self.head_dim).clone()
         v = v.view(hidden_states.size(0), self.num_heads_kv, self.head_dim)
+        if release_attention:
+            v = v.clone()
         g = g.view(hidden_states.size(0), self.num_heads_q, 1).clone()
+        if release_attention:
+            del x, qkv
 
         q = self.q_norm(q, modality_dispatcher=modality_dispatcher)
         k = self.k_norm(k, modality_dispatcher=modality_dispatcher)
@@ -2653,13 +2658,44 @@ class CoreMultiHeadMoE(nn.Module):
         self.local_num_heads = self.padded_num_heads // self.ep_size
         self.local_flatten_num_experts = self.local_num_heads * self.num_experts
 
+        moe_quant = (os.environ.get("MAGI2_MOE_QUANT") or "").strip().lower()
+        if moe_quant not in ("", "nvfp4"):
+            raise ValueError(f"MAGI2_MOE_QUANT must be unset or 'nvfp4', got {moe_quant!r}")
+        self.nvfp4_experts = moe_quant == "nvfp4"
+        self.fp8_experts = env_is_true("MAGI2_MOE_FP8") and not self.nvfp4_experts
+        self.cpu_offload_experts = env_is_true("MAGI2_MOE_CPU_OFFLOAD")
+        self.prefetch_experts = env_is_true("MAGI2_MOE_PREFETCH")
+        expert_store = (os.environ.get("MAGI2_MOE_EXPERT_STORE") or "ram").strip().lower()
+        if expert_store not in ("ram", "ssd"):
+            raise ValueError("MAGI2_MOE_EXPERT_STORE must be 'ram' or 'ssd'")
+        self.ssd_experts = expert_store == "ssd"
+        if self.ssd_experts and not self.cpu_offload_experts:
+            raise ValueError("MAGI2_MOE_EXPERT_STORE=ssd requires MAGI2_MOE_CPU_OFFLOAD=1")
+        if self.ssd_experts and self.ep_size != 1:
+            raise ValueError("MAGI2_MOE_EXPERT_STORE=ssd currently requires ep_size=1")
+        if self.cpu_offload_experts and not self.nvfp4_experts:
+            raise ValueError("MAGI2_MOE_CPU_OFFLOAD=1 requires MAGI2_MOE_QUANT=nvfp4")
+        if self.prefetch_experts and not self.cpu_offload_experts:
+            raise ValueError("MAGI2_MOE_PREFETCH=1 requires MAGI2_MOE_CPU_OFFLOAD=1")
+        self.streaming_experts = self.prefetch_experts or self.ssd_experts
+        self.prefetch_late = self.streaming_experts and env_is_true("MAGI2_MOE_PREFETCH_LATE")
+        self.pin_offloaded_experts = self.cpu_offload_experts and not self.ssd_experts and env_is_true("MAGI2_MOE_OFFLOAD_PIN")
+        self._staged_experts = {}
+        self._lazy_expert_sources = {}
+        expert_device = torch.device("meta") if self.ssd_experts else torch.device("cpu") if self.cpu_offload_experts else None
+
+        def expert_empty(*shape, dtype):
+            kwargs = {"device": expert_device} if expert_device is not None else {}
+            tensor = torch.empty(*shape, dtype=dtype, **kwargs)
+            return tensor.pin_memory() if self.pin_offloaded_experts else tensor
+
         self.gate = nn.Parameter(
             torch.empty(
                 self.local_flatten_num_experts, self.d_head, dtype=torch.float32
             )
         )
         self.W_gate = nn.Parameter(
-            torch.empty(
+            expert_empty(
                 self.local_flatten_num_experts,
                 self.d_head,
                 self.d_expert,
@@ -2667,7 +2703,7 @@ class CoreMultiHeadMoE(nn.Module):
             )
         )
         self.W_up = nn.Parameter(
-            torch.empty(
+            expert_empty(
                 self.local_flatten_num_experts,
                 self.d_head,
                 self.d_expert,
@@ -2675,7 +2711,7 @@ class CoreMultiHeadMoE(nn.Module):
             )
         )
         self.W_down = nn.Parameter(
-            torch.empty(
+            expert_empty(
                 self.local_flatten_num_experts,
                 self.d_expert,
                 self.d_head,
@@ -2690,12 +2726,11 @@ class CoreMultiHeadMoE(nn.Module):
         # E2M1 codes, one E4M3 scale per 16 weights along the input dim, one
         # fp32 scale per expert; 4.5 bits/weight) in the transposed "device"
         # layout of inference/flash_mh_moe/nvfp4.py and are dequantized to
-        # bf16 one layer at a time by a Triton kernel.
-        moe_quant = (os.environ.get("MAGI2_MOE_QUANT") or "").strip().lower()
-        if moe_quant not in ("", "nvfp4"):
-            raise ValueError(f"MAGI2_MOE_QUANT must be unset or 'nvfp4', got {moe_quant!r}")
-        self.nvfp4_experts = moe_quant == "nvfp4"
-        self.fp8_experts = env_is_true("MAGI2_MOE_FP8") and not self.nvfp4_experts
+        # bf16 one layer at a time by a Triton kernel. With
+        # MAGI2_MOE_CPU_OFFLOAD=1 the packed codes and scales stay in host RAM
+        # and are copied to the GPU on demand; MAGI2_MOE_OFFLOAD_PIN=1 pins them.
+        # MAGI2_MOE_PREFETCH=1 double-buffers the next layer on a copy stream.
+        # MAGI2_MOE_EXPERT_STORE=ssd replaces the host copy with lazy layer files.
         self.compute_dtype = config.params_dtype
         if self.nvfp4_experts:
             if config.params_dtype != torch.bfloat16:
@@ -2707,7 +2742,7 @@ class CoreMultiHeadMoE(nn.Module):
                     self,
                     name,
                     nn.Parameter(
-                        torch.empty(n_exp, d_in, d_out // 2, dtype=torch.uint8),
+                        expert_empty(n_exp, d_in, d_out // 2, dtype=torch.uint8),
                         requires_grad=False,
                     ),
                 )
@@ -2715,12 +2750,12 @@ class CoreMultiHeadMoE(nn.Module):
                 # E4M3 codes kept as uint8 so no float cast can touch them
                 self.register_buffer(
                     f"{name}_bscale",
-                    torch.zeros(n_exp, d_in // 16, d_out, dtype=torch.uint8),
+                    expert_empty(n_exp, d_in // 16, d_out, dtype=torch.uint8).zero_(),
                     persistent=False,
                 )
                 self.register_buffer(
                     f"{name}_scale",
-                    torch.zeros(n_exp, dtype=torch.float32),
+                    expert_empty(n_exp, dtype=torch.float32).zero_(),
                     persistent=False,
                 )
         if self.fp8_experts:
@@ -2747,6 +2782,8 @@ class CoreMultiHeadMoE(nn.Module):
         # routing (rank 0 only) at forward call MAGI2_MOE_DUMP_CALL (default 1,
         # i.e. the second denoising step) for the MoE modules listed in
         # MAGI2_MOE_DUMP_KEYS (creation order, default "0,1,8,17,26,34,35").
+        # MAGI2_MOE_DUMP_CALLS="0,1,2" captures adjacent calls instead;
+        # MAGI2_MOE_DUMP_ROUTES_ONLY=1 omits the much larger x_heads tensor.
         self._dump_dir = os.environ.get("MAGI2_MOE_DUMP_DIR") or None
         self._dump_calls = 0
         self.router = nn.Module()
@@ -2792,6 +2829,24 @@ class CoreMultiHeadMoE(nn.Module):
             topk_indices=topk_indices,
             num_experts=self.num_experts,
         )
+        if self.nvfp4_experts and not torch.is_grad_enabled() and env_is_true("MAGI2_MOE_FUSED_NVFP4"):
+            if self.prefetch_late:
+                raise ValueError("MAGI2_MOE_FUSED_NVFP4 requires MAGI2_MOE_PREFETCH_LATE=0")
+            from inference.flash_mh_moe.triton.mh_moe_nvfp4 import mh_moe_fwd_nvfp4_func
+
+            out = mh_moe_fwd_nvfp4_func(
+                x=x_heads,
+                gather_ids=gather_ids,
+                probs=probs,
+                expert_offsets=expert_offsets,
+                W_gate=self._expert_nvfp4_codes("W_gate"),
+                W_up=self._expert_nvfp4_codes("W_up"),
+                W_down=self._expert_nvfp4_codes("W_down"),
+            )
+            for staged in self._staged_experts.values():
+                for tensor in staged:
+                    tensor.record_stream(torch.cuda.current_stream())
+            return out
         if _MOE_AUTOGRAD and torch.is_grad_enabled() and (x_heads.requires_grad or probs.requires_grad):
             # MAGI2_MOE_AUTOGRAD=1 (training): the same kernel forward, plus a backward
             # for the input and the routing probabilities. Expert weights stay constants.
@@ -2812,12 +2867,49 @@ class CoreMultiHeadMoE(nn.Module):
             W_down=self._expert_weight("W_down"),
         )
 
+    def _expert_nvfp4_codes(self, name: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        weight = getattr(self, name)
+        staged = self._staged_experts.get(name)
+        if staged is not None:
+            return staged
+        bscale = getattr(self, f"{name}_bscale")
+        scale = getattr(self, f"{name}_scale")
+        if weight.device.type == "meta":
+            raise RuntimeError("SSD-backed expert bank was not staged before use")
+        if weight.device.type == "cpu":
+            device = torch.device("cuda", torch.cuda.current_device())
+            weight = weight.to(device, non_blocking=weight.is_pinned())
+            bscale = bscale.to(device, non_blocking=bscale.is_pinned())
+            scale = scale.to(device, non_blocking=scale.is_pinned())
+        return weight, bscale, scale.reshape(-1)
+
     def _expert_weight(self, name: str) -> torch.Tensor:
         weight = getattr(self, name)
+        staged = self._staged_experts.get(name)
+        if staged is not None:
+            weight, bscale, scale = staged
+        elif self.nvfp4_experts:
+            bscale = getattr(self, f"{name}_bscale")
+            scale = getattr(self, f"{name}_scale")
+            if weight.device.type == "meta":
+                raise RuntimeError("SSD-backed expert bank was not staged before use")
+            if weight.device.type == "cpu":
+                if not torch.cuda.is_available():
+                    raise RuntimeError("CPU-offloaded experts need a CUDA device for dequantization")
+                device = torch.device("cuda", torch.cuda.current_device())
+                weight = weight.to(device, non_blocking=weight.is_pinned())
+                bscale = bscale.to(device, non_blocking=bscale.is_pinned())
+                scale = scale.to(device, non_blocking=scale.is_pinned())
         if self.nvfp4_experts:
-            return nvfp4_dequant_experts(
-                weight, getattr(self, f"{name}_bscale"), getattr(self, f"{name}_scale")
-            )
+            output = nvfp4_dequant_experts(weight, bscale, scale)
+            if staged is not None:
+                for tensor in staged:
+                    tensor.record_stream(torch.cuda.current_stream(weight.device))
+                if self.prefetch_late:
+                    from inference.flash_mh_moe.expert_prefetch import expert_prefetcher
+
+                    expert_prefetcher.release(self, name, staged)
+            return output
         if not self.fp8_experts:
             return weight
         scale = getattr(self, f"{name}_scale")
@@ -2834,12 +2926,13 @@ class CoreMultiHeadMoE(nn.Module):
 
     @torch.no_grad()
     def release_expert_storage_(self) -> int:
-        """Free the GPU memory behind the expert weights, keeping the tensors.
+        """Free routed expert storage while preserving parameter identities.
 
-        Storage is resized to zero (the FSDP trick), so Parameter objects and
-        anything holding them (compiled graphs, state_dict views) stay valid;
-        ``restore_expert_storage_`` + a reload brings the bytes back.
+        Resident storage is resized to zero (the FSDP trick), so Parameter objects
+        and compiled views stay valid; SSD-backed metadata needs no release.
         """
+        if self.ssd_experts:
+            return 0
         freed = 0
         for tensor in self._expert_storage_tensors():
             storage = tensor.untyped_storage()
@@ -2849,6 +2942,8 @@ class CoreMultiHeadMoE(nn.Module):
 
     @torch.no_grad()
     def restore_expert_storage_(self) -> None:
+        if self.ssd_experts:
+            return
         for param in self._expert_storage_tensors():
             param.untyped_storage().resize_(param.numel() * param.element_size())
         if self.nvfp4_experts:
@@ -2858,6 +2953,8 @@ class CoreMultiHeadMoE(nn.Module):
                 getattr(self, f"{name}_bscale").zero_()
 
     def expert_storage_released(self) -> bool:
+        if self.ssd_experts:
+            return False
         return self.W_gate.untyped_storage().nbytes() == 0
 
     @torch.no_grad()
@@ -2880,6 +2977,11 @@ class CoreMultiHeadMoE(nn.Module):
         param.copy_((value / scale).to(torch.float8_e4m3fn))
         getattr(self, f"{name}_scale").copy_(scale)
 
+    def _expert_load_device(self, param: torch.Tensor) -> torch.device:
+        if param.device.type != "cpu" or not torch.cuda.is_available():
+            return param.device
+        return torch.device("cuda", torch.cuda.current_device())
+
     @torch.no_grad()
     def _load_expert_weight_nvfp4_(self, name: str, value: torch.Tensor) -> None:
         """Quantize a bf16/fp32 ``[E, in, out]`` expert tensor to NVFP4 on its
@@ -2899,9 +3001,10 @@ class CoreMultiHeadMoE(nn.Module):
                 f"{name}: expected [{n_exp}, {d_in}, {2 * half_out}], got {tuple(value.shape)}"
             )
         rule = (os.environ.get("MAGI2_NVFP4_BLOCK_SCALE") or "amax").strip().lower()
+        work_device = self._expert_load_device(param)
         for e0 in range(0, n_exp, 128):
             codes, bcode, s = nvfp4_quantize_experts(
-                value[e0 : e0 + 128].to(param.device), block_scale=rule
+                value[e0 : e0 + 128].to(work_device), block_scale=rule
             )
             packed, bcode_t = nvfp4_pack_device_layout(codes, bcode)
             param[e0 : e0 + 128].copy_(packed)
@@ -2932,10 +3035,11 @@ class CoreMultiHeadMoE(nn.Module):
             raise ValueError(
                 f"{name}: expected NVFP4 codes [{n_exp}, {2 * half_out}, {d_in // 2}], got {tuple(weight.shape)}"
             )
+        work_device = self._expert_load_device(param)
         for e0 in range(0, n_exp, 256):
             packed, bcode_t = nvfp4_device_layout_from_file(
-                weight[e0 : e0 + 256].to(param.device),
-                weight_scale[e0 : e0 + 256].to(param.device),
+                weight[e0 : e0 + 256].to(work_device),
+                weight_scale[e0 : e0 + 256].to(work_device),
             )
             param[e0 : e0 + 256].copy_(packed)
             bscale[e0 : e0 + 256].copy_(bcode_t)
@@ -2946,26 +3050,40 @@ class CoreMultiHeadMoE(nn.Module):
     ) -> None:
         call = self._dump_calls
         self._dump_calls += 1
-        if psm.get_global_rank() != 0 or call != int(os.environ.get("MAGI2_MOE_DUMP_CALL", "1")):
+        calls_spec = os.environ.get("MAGI2_MOE_DUMP_CALLS")
+        if calls_spec:
+            try:
+                calls = {int(value) for value in calls_spec.split(",")}
+            except ValueError as exc:
+                raise ValueError("MAGI2_MOE_DUMP_CALLS must be comma-separated integers") from exc
+        else:
+            calls = {int(os.environ.get("MAGI2_MOE_DUMP_CALL", "1"))}
+        if psm.get_global_rank() != 0 or call not in calls:
             return
         keys = os.environ.get("MAGI2_MOE_DUMP_KEYS", "0,1,8,17,26,34,35").split(",")
         if str(self._moe_key) not in keys:
             return
         os.makedirs(self._dump_dir, exist_ok=True)
+        payload = {
+            "moe_key": self._moe_key,
+            "call": call,
+            "ep_rank": psm.get_local_rank("ep"),
+            "ep_size": self.ep_size,
+            "topk_probs": topk_probs.detach().cpu(),
+            "topk_indices": topk_indices.detach().cpu(),
+        }
+        if not env_is_true("MAGI2_MOE_DUMP_ROUTES_ONLY"):
+            payload["x_heads"] = x_heads.detach().cpu()
         torch.save(
-            {
-                "moe_key": self._moe_key,
-                "call": call,
-                "ep_rank": psm.get_local_rank("ep"),
-                "ep_size": self.ep_size,
-                "x_heads": x_heads.detach().cpu(),
-                "topk_probs": topk_probs.detach().cpu(),
-                "topk_indices": topk_indices.detach().cpu(),
-            },
+            payload,
             os.path.join(self._dump_dir, f"moe_key{self._moe_key:02d}_call{call}.pt"),
         )
 
     def _forward_impl(self, x: torch.Tensor) -> torch.Tensor:
+        if self.streaming_experts and self.has_real_moe_heads:
+            from inference.flash_mh_moe.expert_prefetch import expert_prefetcher
+
+            expert_prefetcher.begin(self, _magi2_moe_registry.get(self._moe_key + 1))
         x_heads = x.view(-1, self.num_heads, self.d_head)
 
         if self.ep_pad_heads > 0:
@@ -2995,6 +3113,10 @@ class CoreMultiHeadMoE(nn.Module):
         if self.ep_pad_heads > 0:
             out = out[:, : self.num_heads, :]
 
+        if self.prefetch_late:
+            expert_prefetcher.end(self, _magi2_moe_registry.get(self._moe_key + 1))
+        if env_is_true("MAGI2_MOE_EMPTY_CACHE"):
+            torch.cuda.empty_cache()
         return out.reshape(-1, self.num_heads * self.d_head)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -3192,8 +3314,9 @@ class PreAdapter(nn.Module):
         time_idx: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         rope = self.rope(coords_mapping)
+        output_dtype = torch.bfloat16 if env_is_true("MAGI2_PREVIEW_PREADAPTER_BF16") else torch.float32
         output_x = torch.zeros(
-            x.shape[0], self.adapter_dim, device=x.device, dtype=torch.float32
+            x.shape[0], self.adapter_dim, device=x.device, dtype=output_dtype
         )
         if text_idx.numel() > 0:
             output_x.index_copy_(
@@ -3201,7 +3324,7 @@ class PreAdapter(nn.Module):
                 text_idx,
                 self.text_embedder(
                     x.index_select(0, text_idx)[:, : self.config.text_in_channels]
-                ),
+                ).to(output_dtype),
             )
         if audio_idx.numel() > 0:
             output_x.index_copy_(
@@ -3209,7 +3332,7 @@ class PreAdapter(nn.Module):
                 audio_idx,
                 self.audio_embedder(
                     x.index_select(0, audio_idx)[:, : self.config.audio_in_channels]
-                ),
+                ).to(output_dtype),
             )
         if video_idx.numel() > 0:
             output_x.index_copy_(
@@ -3217,7 +3340,7 @@ class PreAdapter(nn.Module):
                 video_idx,
                 self.video_embedder(
                     x.index_select(0, video_idx)[:, : self.config.video_in_channels]
-                ),
+                ).to(output_dtype),
             )
         return output_x, rope
 
@@ -3258,9 +3381,23 @@ class PostAdapter(nn.Module):
         return x_out
 
 
+def _preview_stage_memory(layer_idx: int, stage: str) -> None:
+    if layer_idx == 2 and env_is_true("MAGI2_PREVIEW_MEMORY_LOG"):
+        torch.cuda.synchronize()
+        print(
+            f"[magi2 preview stage] layer={layer_idx} {stage} "
+            f"alloc={torch.cuda.memory_allocated() / 2**30:.2f} "
+            f"reserved={torch.cuda.memory_reserved() / 2**30:.2f} "
+            f"peak_alloc={torch.cuda.max_memory_allocated() / 2**30:.2f} "
+            f"peak_reserved={torch.cuda.max_memory_reserved() / 2**30:.2f}",
+            flush=True,
+        )
+
+
 class TransformerLayer(nn.Module):
     def __init__(self, model_config: ModelConfig, layer_idx: int) -> None:
         super().__init__()
+        self._magi2_layer_idx = layer_idx
         num_modality = 3 if layer_idx in model_config.mm_layers else 1
         self.config_mhc = model_config.mhc_config
         self.attention = Attention(
@@ -3375,14 +3512,20 @@ class TransformerLayer(nn.Module):
         h_post_attn_, h_res_attn_, attn_in = self._forward_mhc_pre_attn(
             s, modality_dispatcher
         )
+        _preview_stage_memory(self._magi2_layer_idx, "before attention")
         attn_out = self.attention(
             attn_in, rope, varlen_handler, modality_dispatcher, cp_split_sizes
         )
+        _preview_stage_memory(self._magi2_layer_idx, "after attention")
 
         s_, h_post_mlp_, h_res_mlp_, mlp_in = self._forward_mhc_attn_to_mlp(
             s, attn_out, h_post_attn_, h_res_attn_, modality_dispatcher
         )
+        if env_is_true("MAGI2_PREVIEW_RELEASE_RESIDUAL"):
+            del s, hidden_states
+        _preview_stage_memory(self._magi2_layer_idx, "before MLP")
         mlp_out = self.mlp(mlp_in, modality_dispatcher)
+        _preview_stage_memory(self._magi2_layer_idx, "after MLP")
 
         s = self._forward_mhc_post_mlp(s_, mlp_out, h_post_mlp_, h_res_mlp_)
         return s.reshape(s.shape[0], -1)
@@ -3454,6 +3597,21 @@ class TransformerLayer(nn.Module):
         )
 
 
+def _forward_preview_layer_boxed(layer, x_box, *args, **kwargs):
+    x = x_box[0]
+    x_box[0] = None
+    return layer(x, *args, **kwargs)
+
+
+def _swap_preview_layer_weights_(layer_idx, layer, backup, device):
+    prefix = f"layers.{layer_idx}."
+    for named_tensors in (layer.named_parameters(), layer.named_buffers()):
+        for name, tensor in named_tensors:
+            host = backup.get(prefix + name)
+            if host is not None:
+                tensor.data = host if device is None else host.to(device)
+
+
 @magi_compile(
     dynamic_arg_dims={
         "x": 0,
@@ -3494,8 +3652,39 @@ class TransformerBlock(nn.Module):
                     use_reentrant=False,
                 )
         else:
-            for layer in self.layers:
-                x = layer(x, rope, varlen_handler, modality_dispatcher, cp_split_sizes)
+            backup = getattr(self, "_nonexpert_cpu_backup", None)
+            ssd_store = getattr(self, "_nonexpert_ssd_store", None)
+            layer_mem_log = env_is_true("MAGI2_PREVIEW_MEMORY_LOG")
+            x_box = [x]
+            del x
+            for layer_idx, layer in enumerate(self.layers):
+                if layer_mem_log:
+                    torch.cuda.synchronize()
+                    torch.cuda.reset_peak_memory_stats()
+                if backup is not None:
+                    _swap_preview_layer_weights_(layer_idx, layer, backup, x_box[0].device)
+                if ssd_store is not None:
+                    ssd_store.load(layer, f"block.layers.{layer_idx}", x_box[0].device)
+                x_box[0] = _forward_preview_layer_boxed(
+                    layer, x_box, rope, varlen_handler, modality_dispatcher, cp_split_sizes
+                )
+                if layer_mem_log:
+                    torch.cuda.synchronize()
+                    print(
+                        f"[magi2 preview mem] layer={layer_idx} "
+                        f"alloc={torch.cuda.memory_allocated() / 2**30:.2f} "
+                        f"reserved={torch.cuda.memory_reserved() / 2**30:.2f} "
+                        f"peak_alloc={torch.cuda.max_memory_allocated() / 2**30:.2f} "
+                        f"peak_reserved={torch.cuda.max_memory_reserved() / 2**30:.2f}",
+                        flush=True,
+                    )
+                if ssd_store is not None:
+                    ssd_store.park(layer, f"block.layers.{layer_idx}")
+                if backup is not None:
+                    _swap_preview_layer_weights_(layer_idx, layer, backup, None)
+                if backup is not None or ssd_store is not None:
+                    torch.cuda.empty_cache()
+            x = x_box[0]
         x = modality_dispatcher._inv_permute(x)
         return x
 
@@ -3587,20 +3776,44 @@ class Transformer(nn.Module):
         text_idx = (modality_mapping == Modality.TEXT).nonzero().flatten()
         time_idx = time_mask.nonzero().flatten()
 
+        cpu_adapters = getattr(self, "_magi2_cpu_adapters", False)
+        if cpu_adapters:
+            self.pre_adapter.to(x.device)
         x, rope = self.pre_adapter(
             x, coords_mapping, video_idx, audio_idx, text_idx, time_idx
         )
+        if cpu_adapters:
+            self.pre_adapter.to("cpu")
+            torch.cuda.empty_cache()
         if time_token_sequence is not None and time_token_sequence.shape[-1] > 0:
             x[:, : time_token_sequence.shape[-1]] = time_token_sequence.to(x.dtype)
 
-        x = self.block(
-            x,
-            rope,
-            varlen_handler=varlen_handler,
-            modality_dispatcher=modality_dispatcher,
-            cp_split_sizes=cp_split_sizes_t,
-        )
+        if env_is_true("MAGI2_PREVIEW_RELEASE_INPUT"):
+            x_box = [x]
+            del x
+            x_box[0] = _forward_preview_layer_boxed(
+                self.block,
+                x_box,
+                rope,
+                varlen_handler=varlen_handler,
+                modality_dispatcher=modality_dispatcher,
+                cp_split_sizes=cp_split_sizes_t,
+            )
+            x = x_box[0]
+        else:
+            x = self.block(
+                x,
+                rope,
+                varlen_handler=varlen_handler,
+                modality_dispatcher=modality_dispatcher,
+                cp_split_sizes=cp_split_sizes_t,
+            )
+        if cpu_adapters:
+            self.post_adapter.to(x.device)
         x_out = self.post_adapter(x, video_idx, audio_idx)
+        if cpu_adapters:
+            self.post_adapter.to("cpu")
+            torch.cuda.empty_cache()
         x_out = ulysses_scheduler().undispatch(x_out)
         return x_out
 

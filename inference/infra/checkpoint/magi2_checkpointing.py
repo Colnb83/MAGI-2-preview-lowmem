@@ -33,7 +33,7 @@ from tqdm.auto import tqdm
 
 from inference.common.magi2_config import EngineConfig
 from inference.infra.distributed import psm
-from inference.utils import print_rank_0
+from inference.utils import env_is_true, print_rank_0
 
 _INDEX_NAME = "model.safetensors.index.json"
 _SINGLE_NAME = "model.safetensors"
@@ -194,10 +194,169 @@ _EXPERT_WEIGHT_SUFFIXES = ("moe_mlp.W_gate", "moe_mlp.W_up", "moe_mlp.W_down")
 
 @torch.no_grad()
 def release_preview_experts_(model: torch.nn.Module) -> int:
-    """Free every MoE layer's expert weights on GPU; returns bytes freed."""
+    """Free every MoE layer's routed expert storage; returns bytes freed."""
+    from inference.model.magi2_preview import CoreMultiHeadMoE
+    from inference.utils import env_is_true
+
+    if env_is_true("MAGI2_MOE_PREFETCH") or (os.environ.get("MAGI2_MOE_EXPERT_STORE") or "ram").lower() == "ssd":
+        from inference.flash_mh_moe.expert_prefetch import expert_prefetcher
+
+        expert_prefetcher.reset()
+    return sum(m.release_expert_storage_() for m in model.modules() if isinstance(m, CoreMultiHeadMoE))
+
+
+_PREVIEW_NONEXPERT_STATE = "_refiner32_nonexpert_state"
+
+
+def _park_ssd_tensor_(tensor: torch.Tensor) -> None:
+    if not hasattr(tensor, "_magi2_ssd_shape") or tensor.numel() > 0:
+        tensor._magi2_ssd_shape = tuple(tensor.shape)
+    tensor.data = torch.empty(0, dtype=tensor.dtype, device="cpu")
+
+
+class SafetensorsSSDLayerStore:
+    def __init__(self, checkpoint_dir: str):
+        self.checkpoint_dir = checkpoint_dir
+        self.file_map = read_safetensors_weight_map(checkpoint_dir)
+        self.use_ema_bias = (os.environ.get("MAGI2_ROUTER_BIAS_SOURCE") or "ema").strip().lower() != "main"
+
+    def source_key(self, key: str) -> str:
+        if self.use_ema_bias and key.endswith("moe_mlp.router.expert_bias"):
+            return key + "_ema"
+        return key
+
+    def has(self, key: str) -> bool:
+        return self.source_key(key) in self.file_map
+
+    @torch.no_grad()
+    def load(self, layer: torch.nn.Module, prefix: str, device: torch.device) -> None:
+        if device.type != "cuda":
+            raise ValueError("SSD layer loading requires a CUDA destination")
+        targets = []
+        for named_tensors in (layer.named_parameters(), layer.named_buffers()):
+            for name, tensor in named_tensors:
+                key = f"{prefix}.{name}"
+                source_key = self.source_key(key)
+                if source_key in self.file_map:
+                    targets.append((key, source_key, tensor))
+        by_shard = defaultdict(list)
+        for key, source_key, tensor in targets:
+            by_shard[self.file_map[source_key]].append((key, source_key, tensor))
+        for path, shard_targets in by_shard.items():
+            with safe_open(path, framework="pt", device="cpu") as handle:
+                for _key, source_key, tensor in shard_targets:
+                    target = tensor
+                    original_shape = getattr(tensor, "_magi2_ssd_shape", None)
+                    if original_shape is not None and tuple(tensor.shape) != original_shape:
+                        target = torch.empty(original_shape, dtype=tensor.dtype, device="meta")
+                    value = _read_ep_slice(handle, source_key, target)
+                    tensor.data = value.to(device=device, dtype=tensor.dtype)
+                    del value
+
+    @torch.no_grad()
+    def park(self, layer: torch.nn.Module, prefix: str) -> None:
+        for named_tensors in (layer.named_parameters(), layer.named_buffers()):
+            for name, tensor in named_tensors:
+                if self.has(f"{prefix}.{name}"):
+                    _park_ssd_tensor_(tensor)
+
+
+@torch.no_grad()
+def stream_preview_nonexpert_layers_ssd_(model: torch.nn.Module, engine_config: EngineConfig) -> int:
+    checkpoint_dir = resolve_nvfp4_checkpoint_dir() or engine_config.load
+    if not checkpoint_dir:
+        raise ValueError("Preview SSD non-expert streaming requires a checkpoint directory")
+    store = SafetensorsSSDLayerStore(checkpoint_dir)
+    backup = {}
+    parked = 0
+    tensors = list(model.block.named_parameters()) + list(model.block.named_buffers())
+    for name, tensor in tensors:
+        if tensor.device.type != "cuda":
+            continue
+        if store.has(f"block.{name}"):
+            parked += tensor.numel() * tensor.element_size()
+            _park_ssd_tensor_(tensor)
+        else:
+            backup[name] = tensor.data.detach().cpu()
+            tensor.data = backup[name]
+    model.block._nonexpert_cpu_backup = backup
+    model.block._nonexpert_ssd_store = store
+    print_rank_0(
+        f"[magi2] preview non-expert SSD streaming: {parked / 2**30:.2f} GiB on demand; "
+        f"{sum(t.numel() * t.element_size() for t in backup.values()) / 2**20:.1f} MiB CPU sidecar"
+    )
+    return parked
+
+
+@torch.no_grad()
+def stream_refiner_nonexpert_layers_ssd_(model: torch.nn.Module, checkpoint_dir: str) -> int:
+    store = SafetensorsSSDLayerStore(checkpoint_dir)
+    parked = 0
+    for name, tensor in list(model.block.named_parameters()) + list(model.block.named_buffers()):
+        if not store.has(f"block.{name}"):
+            raise KeyError(f"Refiner tensor block.{name} is missing from {checkpoint_dir}")
+        parked += tensor.numel() * tensor.element_size()
+        _park_ssd_tensor_(tensor)
+    model._refiner_ssd_store = store
+    print_rank_0(f"[magi2] refiner non-expert SSD streaming: {parked / 2**30:.2f} GiB on demand")
+    return parked
+
+
+@torch.no_grad()
+def stream_preview_nonexpert_layers_(model: torch.nn.Module) -> int:
+    backup = {}
+    tensors = list(model.block.named_parameters()) + list(model.block.named_buffers())
+    for name, tensor in tensors:
+        if tensor.device.type == "cuda":
+            backup[name] = tensor.data.detach().cpu()
+    for name, tensor in tensors:
+        if name in backup:
+            tensor.data = backup[name]
+    model.block._nonexpert_cpu_backup = backup
+    parked = sum(tensor.numel() * tensor.element_size() for tensor in backup.values())
+    print_rank_0(f"[magi2] preview non-expert layer streaming: {parked / 2**30:.2f} GiB on CPU")
+    return parked
+
+
+@torch.no_grad()
+def park_preview_nonexpert_(model: torch.nn.Module) -> int:
+    """Move resident non-expert tensors to CPU; returns bytes moved."""
+    if getattr(model, _PREVIEW_NONEXPERT_STATE, None) is not None:
+        return 0
     from inference.model.magi2_preview import CoreMultiHeadMoE
 
-    return sum(m.release_expert_storage_() for m in model.modules() if isinstance(m, CoreMultiHeadMoE))
+    expert_tensors = {
+        id(tensor)
+        for module in model.modules()
+        if isinstance(module, CoreMultiHeadMoE)
+        for tensor in module._expert_storage_tensors()
+    }
+    state = []
+    setattr(model, _PREVIEW_NONEXPERT_STATE, state)
+    parked = 0
+    for tensor in (*model.parameters(), *model.buffers()):
+        if id(tensor) in expert_tensors or tensor.device.type != "cuda":
+            continue
+        state.append((tensor, tensor.device))
+        parked += tensor.numel() * tensor.element_size()
+        tensor.data = tensor.data.to("cpu")
+    return parked
+
+
+@torch.no_grad()
+def restore_preview_nonexpert_(model: torch.nn.Module) -> int:
+    """Restore tensors moved by ``park_preview_nonexpert_``; safe to retry."""
+    state = getattr(model, _PREVIEW_NONEXPERT_STATE, None)
+    if state is None:
+        return 0
+    restored = 0
+    while state:
+        tensor, device = state[-1]
+        tensor.data = tensor.data.to(device)
+        restored += tensor.numel() * tensor.element_size()
+        state.pop()
+    delattr(model, _PREVIEW_NONEXPERT_STATE)
+    return restored
 
 
 @torch.no_grad()
@@ -279,11 +438,29 @@ def stream_load_magi2_model_(
     modules = dict(model.named_modules())
     device = next(model.parameters()).device
 
+    lazy_modules = [
+        (mod_name, module) for mod_name, module in modules.items()
+        if isinstance(module, CoreMultiHeadMoE) and module.ssd_experts
+    ]
+    if lazy_modules:
+        from inference.flash_mh_moe.expert_prefetch import LazyNVFP4Source
+
+        if nvfp4_dir is None:
+            raise ValueError("MAGI2_MOE_EXPERT_STORE=ssd requires the pre-quantized NVFP4 checkpoint")
+        for mod_name, module in lazy_modules:
+            for name in module._EXPERT_PARAM_NAMES:
+                key = f"{mod_name}.{name}"
+                module._lazy_expert_sources[name] = LazyNVFP4Source(
+                    key, file_map, cold=env_is_true("MAGI2_MOE_SSD_COLD")
+                )
+        print_rank_0(f"[magi2] SSD-backed expert store: {len(lazy_modules)} MoE layers; no full host copy")
+
     by_shard: dict[str, list[str]] = defaultdict(list)
     for key, path in weight_map.items():
         by_shard[path].append(key)
 
     copied_bias = 0
+    skipped_lazy = 0
     for path, keys in tqdm(sorted(by_shard.items()), desc="Streaming shards", disable=psm.get_global_rank() != 0):
         with safe_open(path, framework="pt") as handle:
             for key in keys:
@@ -292,6 +469,9 @@ def stream_load_magi2_model_(
                 mod_name, _, attr = key.rpartition(".")
                 module = modules.get(mod_name)
                 if key in nvfp4_keys:
+                    if module.ssd_experts:
+                        skipped_lazy += 1
+                        continue
                     rows = targets[key].shape[0]
                     parts = []
                     for suffix in (".weight", ".weight_scale", ".weight_scale_2"):
@@ -314,7 +494,7 @@ def stream_load_magi2_model_(
                     copied_bias += 1
                 del value
     torch.cuda.synchronize(device)
-    print_rank_0(f"[magi2] Streamed {len(weight_map)} tensors; router bias from EMA: {copied_bias}")
+    print_rank_0(f"[magi2] Streamed {len(weight_map) - skipped_lazy} tensors; lazy expert banks: {skipped_lazy}; router bias from EMA: {copied_bias}")
 
 
 def load_magi2_model_state_dict(model: torch.nn.Module, engine_config: EngineConfig) -> Mapping[str, Any]:
