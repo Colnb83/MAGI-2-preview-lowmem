@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import math
+import os
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any, Literal, Optional, TYPE_CHECKING
@@ -503,6 +504,46 @@ class SimplePackedData:
         return torch.stack(video_x_t_list, dim=0), torch.stack(audio_x_t_list, dim=0)
 
 
+@dataclass
+class RefinerDirectInput:
+    """Unpadded source rows in their original packed order."""
+
+    sources: list[torch.Tensor]
+    token_order: Optional[torch.Tensor] = None
+
+    @property
+    def device(self):
+        return self.sources[0].device
+
+    @property
+    def dtype(self):
+        return self.sources[0].dtype
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (
+            sum(source.shape[0] for source in self.sources),
+            max(source.shape[-1] for source in self.sources),
+        )
+
+    def gather(self, indices: torch.Tensor, channels: int) -> torch.Tensor:
+        rows = self.token_order[indices] if self.token_order is not None else indices
+        out = torch.zeros(rows.numel(), channels, dtype=self.dtype, device=self.device)
+        start = 0
+        for source in self.sources:
+            end = start + source.shape[0]
+            selected = (rows >= start) & (rows < end)
+            source_rows = rows[selected] - start
+            width = min(channels, source.shape[-1])
+            out[selected, :width] = source[source_rows, :width]
+            start = end
+        return out
+
+    def materialize(self) -> torch.Tensor:
+        indices = torch.arange(self.shape[0], device=self.device)
+        return self.gather(indices, self.shape[1])
+
+
 class Magi2RefinerDataProxy:
     def __init__(self, config: Magi2RefinerDataProxyConfig):
         self.patch_size = config.patch_size
@@ -798,6 +839,7 @@ class Magi2RefinerDataProxy:
     def process_input(self, transported_data):
         # init img2col module
 
+        direct_source = os.environ.get("MAGI2_REFINER_32GB", "0") == "1"
         batch_size, input_video_channel, t, h, w = transported_data.x_t.shape
         # 1. Process video features, keep batch dimension
         x_t = self.img2tokens(transported_data.x_t)
@@ -845,16 +887,18 @@ class Magi2RefinerDataProxy:
             max_seqlen_k=simple_packed_data.max_seqlen.to(torch.int32).cuda(),
         )
 
-        x = simple_packed_data.token_sequence
+        x = None if direct_source else simple_packed_data.token_sequence
         coords_mapping = simple_packed_data.coords_mapping
         modality_mapping = simple_packed_data.modality_mapping
         token_restore_order = None
+        token_order = None
+        device = simple_packed_data[0].device
 
         if self.use_window_attn:
             assert batch_size == 1, "window attention only supports batch size 1"
             item = simple_packed_data[0]
             local_attn_handler = self._build_window_local_attn_handler(
-                item, int(simple_packed_data.total_token_num), x.device
+                item, int(simple_packed_data.total_token_num), device
             )
             level = str(self.window_attn_config.get("level", "block")).lower()
             if level == "block":
@@ -885,9 +929,10 @@ class Magi2RefinerDataProxy:
                     patch_nums=patch_nums,
                     block_sizes=block_sizes,
                     valid_token_num=int(simple_packed_data.total_token_num),
-                    device=x.device,
+                    device=device,
                 )
-                x = x[token_order]
+                if x is not None:
+                    x = x[token_order]
                 coords_mapping = coords_mapping[token_order]
                 modality_mapping = modality_mapping[token_order]
         elif self.frame_receptive_field != -1:
@@ -906,6 +951,22 @@ class Magi2RefinerDataProxy:
                 local_attn_handler.max_seqlen_q = local_attn_handler.max_seqlen_q.item()
         else:
             local_attn_handler = None
+
+        if direct_source:
+            x = RefinerDirectInput(
+                sources=[
+                    source
+                    for item in simple_packed_data.items
+                    for source in (
+                        item.video_x_t,
+                        item.audio_x_t,
+                        item.txt_feat,
+                        item.ref_audio_feat,
+                        item.ref_video_feat,
+                    )
+                ],
+                token_order=token_order,
+            )
 
         self.saved_for_output(
             simple_packed_data=simple_packed_data,

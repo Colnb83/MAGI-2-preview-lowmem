@@ -15,6 +15,7 @@
 from typing import List, Optional, Tuple, Union
 
 import json
+import os
 import torch
 import torch.nn as nn
 from inference.utils.diffusers_compat import ConfigMixin, ModelMixin, register_to_config
@@ -23,6 +24,36 @@ from inference.utils.magi_compat import magi_compile
 
 
 __all__ = ["TurboVAED"]
+
+
+def _turbo_vae_tile_config() -> Tuple[Optional[Tuple[int, int]], int]:
+    value = os.environ.get("MAGI2_TURBO_VAE_TILE_HW", "").strip()
+    if not value:
+        return None, 16
+
+    try:
+        tile_hw = tuple(int(part) for part in value.replace(",", " ").split())
+    except ValueError as exc:
+        raise ValueError(
+            "MAGI2_TURBO_VAE_TILE_HW must be two positive integers, "
+            "for example '16 16' or '16,16'"
+        ) from exc
+    if len(tile_hw) != 2 or min(tile_hw) <= 0:
+        raise ValueError(
+            "MAGI2_TURBO_VAE_TILE_HW must be two positive integers, "
+            "for example '16 16' or '16,16'"
+        )
+
+    try:
+        overlap = int(os.environ.get("MAGI2_TURBO_VAE_TILE_OVERLAP", "16"))
+    except ValueError as exc:
+        raise ValueError(
+            "MAGI2_TURBO_VAE_TILE_OVERLAP must be a non-negative integer"
+        ) from exc
+    if overlap < 0:
+        raise ValueError("MAGI2_TURBO_VAE_TILE_OVERLAP must be a non-negative integer")
+    return tile_hw, overlap
+
 
 ACT2CLS = {
     "swish": nn.SiLU,
@@ -879,7 +910,7 @@ class TurboVAED(ModelMixin, ConfigMixin):
                 -0.0667,
             ],
             dtype=torch.float32,
-            device="cuda",
+            device="cpu",
         )
         self.std = torch.tensor(
             [
@@ -933,13 +964,64 @@ class TurboVAED(ModelMixin, ConfigMixin):
                 0.7744,
             ],
             dtype=torch.float32,
-            device="cuda",
+            device="cpu",
         )
         self.scale = [self.mean, 1.0 / self.std]
 
-    def _sliding_window_decode(self, z, output_offload=False):
+    def _decode_window(
+        self,
+        z: torch.Tensor,
+        is_first_chunk: bool,
+        tile_hw: Optional[Tuple[int, int]] = None,
+        tile_overlap: int = 16,
+    ) -> torch.Tensor:
+        if tile_hw is None:
+            return self.decoder(z, is_first_chunk=is_first_chunk)
+
+        tile_h, tile_w = tile_hw
+        latent_h, latent_w = z.shape[-2:]
+        scale = self.spatial_compression_ratio
+        rows = []
+        for h0 in range(0, latent_h, tile_h):
+            h1 = min(h0 + tile_h, latent_h)
+            hs = max(0, h0 - tile_overlap)
+            he = min(latent_h, h1 + tile_overlap)
+            row = []
+            for w0 in range(0, latent_w, tile_w):
+                w1 = min(w0 + tile_w, latent_w)
+                ws = max(0, w0 - tile_overlap)
+                we = min(latent_w, w1 + tile_overlap)
+                tile = self.decoder(
+                    z[:, :, :, hs:he, ws:we], is_first_chunk=is_first_chunk
+                )
+                expected_hw = ((he - hs) * scale, (we - ws) * scale)
+                if tile.shape[-2:] != expected_hw:
+                    raise RuntimeError(
+                        "TurboVAE spatial tiling expected decoder output shape "
+                        f"{expected_hw}, got {tuple(tile.shape[-2:])}"
+                    )
+                core = tile[
+                    ...,
+                    (h0 - hs) * scale : (h1 - hs) * scale,
+                    (w0 - ws) * scale : (w1 - ws) * scale,
+                ]
+                row.append(core.cpu())
+                del tile, core
+            rows.append(torch.cat(row, dim=-1))
+            del row
+        out = torch.cat(rows, dim=-2)
+        del rows
+        return out
+
+    def _sliding_window_decode(
+        self,
+        z,
+        output_offload=False,
+        tile_hw: Optional[Tuple[int, int]] = None,
+        tile_overlap: int = 16,
+    ):
         z_dtype = z.dtype
-        scale = self.scale
+        scale = [self.mean.to(z.device), (1.0 / self.std).to(z.device)]
         assert isinstance(scale[0], torch.Tensor), "scale[0] must be a tensor"
         z = z / scale[1].view(1, self.z_dim, 1, 1, 1) + scale[0].view(
             1, self.z_dim, 1, 1, 1
@@ -973,17 +1055,26 @@ class TurboVAED(ModelMixin, ConfigMixin):
 
         # 2. Decode with overlapping windows
         # Collect chunks on CPU to avoid GPU OOM for high resolution (e.g., 1080P) when output_offload=True
+        output_offload = output_offload or tile_hw is not None
         out_chunks = []
 
         if num_frames == first_chunk_size:
             # if only one chunk, decode directly
-            out = self.decoder(z, is_first_chunk=True)
+            out = self._decode_window(
+                z,
+                is_first_chunk=True,
+                tile_hw=tile_hw,
+                tile_overlap=tile_overlap,
+            )
             out_chunks.append(out.cpu() if output_offload else out)
             del out
         else:
             # first chunk: attach the right frame
-            out = self.decoder(
-                z[:, :, 0 : first_chunk_size + 1, :, :], is_first_chunk=True
+            out = self._decode_window(
+                z[:, :, 0 : first_chunk_size + 1, :, :],
+                is_first_chunk=True,
+                tile_hw=tile_hw,
+                tile_overlap=tile_overlap,
             )
             out = out[:, :, :-num_overlap_pixel_frames]
             out_chunks.append(out.cpu() if output_offload else out)
@@ -1000,7 +1091,12 @@ class TurboVAED(ModelMixin, ConfigMixin):
                     f"left: {left}, right: {right}, num_frames: {num_frames}"
                 )
 
-                out_ = self.decoder(z[:, :, left:right, :, :], is_first_chunk=False)
+                out_ = self._decode_window(
+                    z[:, :, left:right, :, :],
+                    is_first_chunk=False,
+                    tile_hw=tile_hw,
+                    tile_overlap=tile_overlap,
+                )
 
                 if is_last_chunk:
                     out_ = out_[:, :, num_overlap_pixel_frames:]
@@ -1024,7 +1120,13 @@ class TurboVAED(ModelMixin, ConfigMixin):
 
     @magi_compile(dynamic_arg_dims=({"z": [3, 4]}))
     def decode(self, z: torch.Tensor, output_offload: bool = False):
-        return self._sliding_window_decode(z, output_offload=output_offload)
+        tile_hw, tile_overlap = _turbo_vae_tile_config()
+        return self._sliding_window_decode(
+            z,
+            output_offload=output_offload,
+            tile_hw=tile_hw,
+            tile_overlap=tile_overlap,
+        )
 
 
 def get_turbo_vaed(

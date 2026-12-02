@@ -37,6 +37,7 @@ def parse_args():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--latent", default=None, help="decode: latent .pt (default random)")
     p.add_argument("--out", default=None, help="write results as JSON")
+    p.add_argument("--save-video", default=None, help="decode: save the decoded video here")
     return p.parse_args()
 
 
@@ -94,7 +95,15 @@ def load_refiner(config, device):
     from inference.infra.checkpoint.load_checkpoint import load_magi2_refiner
 
     t0 = time.perf_counter()
-    model = load_magi2_refiner(config).to(device).eval()
+    model = load_magi2_refiner(config)
+    if os.environ.get("MAGI2_REFINER_STREAM_LAYERS") == "1":
+        from inference.common.offload_utils import OffloadMode, OffloadUtils
+
+        OffloadUtils.setup(model, OffloadMode.ROUNDTRIP, device)
+        OffloadUtils.load(model, device)
+    else:
+        model = model.to(device)
+    model.eval()
     torch.cuda.synchronize()
     print(f"[probe] refiner on GPU in {time.perf_counter() - t0:.1f}s, "
           f"allocated={torch.cuda.memory_allocated() / GiB:.2f}GiB", flush=True)
@@ -145,12 +154,13 @@ def mode_profile(args, model, make, context):
 
     inp = make(context)
     n_tok = inp[0].shape[0]
+    stock_inp = inp if isinstance(inp[0], torch.Tensor) else (inp[0].materialize(), *inp[1:])
     stock = R.Transformer._magi2_stock_forward
     eager = getattr(stock, "_torchdynamo_orig_callable", None) or stock.__wrapped__
     base = torch.cuda.memory_allocated()
     torch.cuda.reset_peak_memory_stats()
     t0 = time.perf_counter()
-    out = eager(model, *inp)
+    out = eager(model, *stock_inp)
     torch.cuda.synchronize()
     dt = time.perf_counter() - t0
     unit = n_tok * 4096 * 2  # one bf16 activation
@@ -184,13 +194,14 @@ def _with_env(fn, **env):
 def mode_exact(args, model, make, context):
     from inference.model import magi2_refiner as R
 
-    assert hasattr(R.Transformer, "_magi2_stock_forward"), "run with MAGI2_REFINER_LOWMEM=1"
+    assert hasattr(R.Transformer, "_magi2_stock_forward"), "run with MAGI2_REFINER_LOWMEM=1 or MAGI2_REFINER_32GB=1"
     inp = make(context)
+    stock_inp = inp if isinstance(inp[0], torch.Tensor) else (inp[0].materialize(), *inp[1:])
     res = {"tokens": int(inp[0].shape[0])}
     outs = {}
     for tag, fn in (
-        ("stock_a", lambda: model._magi2_stock_forward(*inp)),
-        ("stock_b", lambda: model._magi2_stock_forward(*inp)),
+        ("stock_a", lambda: model._magi2_stock_forward(*stock_inp)),
+        ("stock_b", lambda: model._magi2_stock_forward(*stock_inp)),
         ("lowmem_a", lambda: model(*inp)),
         ("lowmem_b", lambda: model(*inp)),
         # One slice per modality and all heads in one attention call: the
@@ -214,7 +225,7 @@ def mode_exact(args, model, make, context):
     stock = R.Transformer._magi2_stock_forward
     eager = getattr(stock, "_torchdynamo_orig_callable", None) or getattr(stock, "__wrapped__", None)
     if eager is not None and os.environ.get("PROBE_STOCK_EAGER", "1") == "1":
-        outs["stock_eager"] = eager(model, *inp).clone()
+        outs["stock_eager"] = eager(model, *stock_inp).clone()
     pairs = [("stock_b", "stock_a"), ("lowmem_a", "stock_a"), ("lowmem_b", "lowmem_a"),
              ("lowmem_whole", "stock_a"), ("lowmem_slices_only", "lowmem_whole"),
              ("lowmem_heads_only", "lowmem_whole"), ("lowmem_a", "lowmem_whole")]
@@ -270,6 +281,15 @@ def mode_decode(args, config, device):
              "peak_reserved_GiB": torch.cuda.max_memory_reserved() / GiB}
         res["decodes"].append(r)
         print(f"[probe] decode {i}: {r}", flush=True)
+        if args.save_video:
+            import imageio
+            import numpy as np
+
+            video = out.squeeze(0).permute(1, 2, 3, 0)
+            video = video.float().mul(0.5).add(0.5).clamp(0, 1).mul(255).cpu().numpy().astype(np.uint8)
+            os.makedirs(os.path.dirname(os.path.abspath(args.save_video)), exist_ok=True)
+            imageio.mimwrite(args.save_video, video, fps=25, quality=8, output_params=["-loglevel", "error"])
+            print(f"[probe] saved decode to {args.save_video}", flush=True)
         del out
     return res
 

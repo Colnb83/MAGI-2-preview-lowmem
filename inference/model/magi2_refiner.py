@@ -2306,7 +2306,7 @@ class Transformer(torch.nn.Module):
         return x_out
 
 
-if _env_flag("MAGI2_REFINER_LOWMEM", False):
+if _env_flag("MAGI2_REFINER_LOWMEM", False) or os.environ.get("MAGI2_REFINER_32GB", "0") == "1":
     # Opt-in memory-bounded forward for one-card 1080p (same maths, run in
     # sequence slices and head groups). Unset: nothing above is touched.
     from inference.model.refiner_lowmem import install as _install_lowmem
