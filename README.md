@@ -21,6 +21,10 @@ The original upstream README (model description, prompt-enhancement details) is 
 [`docs/UPSTREAM_README.md`](docs/UPSTREAM_README.md). The two-GPU (2× 96 GB) setup this fork started
 from is documented further down; it shares the setup steps.
 
+**Related:**
+- [`colinb83/MAGI-2-preview-NVFP4`](https://huggingface.co/colinb83/MAGI-2-preview-NVFP4) (Hugging Face) — the pre-quantised NVFP4 preview weights this fork loads.
+- [`Colnb83/comfyui-magi2-native`](https://github.com/Colnb83/comfyui-magi2-native) — run the same pipeline natively inside ComfyUI.
+
 ---
 
 ## Run on an RTX 5090 (32 GB)
